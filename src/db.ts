@@ -381,6 +381,20 @@ export class MemoryDb {
     return undefined
   }
 
+  /** 短 id 全量解析（#62）：返回全部前缀命中（跨表）。findById 首条语义只配只读展示；
+   *  写路径必须走这里做歧义拒绝——findById 首条 + 拿解析出的全 id 去 update，会绕过
+   *  update 内部的 LIKE 歧义守卫，静默改错条目。 */
+  findByIdAll(id: string): Array<{ row: MemoryRow; level: Level }> {
+    const prefix = id.length < 36
+    const out: Array<{ row: MemoryRow; level: Level }> = []
+    for (const level of LEVELS) {
+      const sql = prefix ? `SELECT * FROM ${level} WHERE id LIKE ?` : `SELECT * FROM ${level} WHERE id = ?`
+      const rows = this.db.prepare(sql).all(prefix ? `${id}%` : id) as Record<string, unknown>[]
+      for (const r of rows) out.push({ row: this.fromRow(level, r), level })
+    }
+    return out
+  }
+
   update(level: Level, id: string, patch: MemoryPatch): boolean {
     const sets: string[] = []
     const args: unknown[] = []
@@ -572,6 +586,7 @@ export class MemoryDb {
       this.db.exec('ROLLBACK')
       throw error
     }
+
   }
 
   // ── dream 失败计数（issue #36）──────────────────────────────────────────────
@@ -609,6 +624,21 @@ export class MemoryDb {
   clearDreamFailure(sessionId: string): void {
     this.db.prepare(`DELETE FROM dream_meta WHERE key = ?`).run(`dreamfail_t:${sessionId}`)
     this.db.prepare(`DELETE FROM dream_meta WHERE key = ?`).run(`dreamfail_c:${sessionId}`)
+  }
+
+  /** dream_meta 通用读写（KV，跨实例/重启共享）。当前用于轮次计划快照
+   *  `dreamplan:<sid>`（#69）。 */
+  setDreamMeta(key: string, value: string): void {
+    this.db.prepare(`INSERT INTO dream_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`).run(key, value)
+  }
+
+  getDreamMeta(key: string): string | undefined {
+    const r = this.db.prepare(`SELECT value FROM dream_meta WHERE key = ?`).get(key) as { value: unknown } | undefined
+    return typeof r?.value === 'string' ? r.value : undefined
+  }
+
+  delDreamMeta(key: string): void {
+    this.db.prepare(`DELETE FROM dream_meta WHERE key = ?`).run(key)
   }
 
   /** 是否有进行中/未收尾的 dream（租约存在，无论是否过期）。 */

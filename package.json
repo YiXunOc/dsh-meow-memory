@@ -1,6 +1,6 @@
 {
   "name": "meow-memory",
-  "version": "0.31.5",
+  "version": "0.31.6",
   "description": "Cross-session project memory for DeepSeek Harness: seven-layer SQLite memory, first-turn snapshot injection, per-message keyword hits, memory_remember/search/project tools, automatic reflection with reflection-fold UI, and idle-triggered dream consolidation (peak-hour suppressed).",
   "keywords": [
     "deepseek-harness",
@@ -48,6 +48,9 @@
     "test": "npm run build && node scripts/check-lang.mjs && node test.mjs && node tests/task-journal.mjs && node tests/task-lifecycle.mjs && node tests/client-task-card.mjs && node tests/task-markdown.mjs && node tests/startup-nonblocking.mjs && node tests/session-migration.mjs && node tests/packed-worker.mjs && node tests/config-volatile.mjs && node tests/optional-subagents-cordis.mjs && node tests/client-fold.mjs && node tests/client-i18n.mjs && node tests/settings-page.mjs && node tests/client-delegate-notice.mjs && node tests/client-delegate-vanish.mjs && node tests/client-dream-icon.mjs && node tests/client-dream-skip.mjs",
     "check-lang": "node scripts/check-lang.mjs",
     "link-workspace": "powershell -ExecutionPolicy Bypass -File scripts/link-workspace.ps1"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/schemastery": "^3.18.1"
   },
   "devDependencies": {
     "@deepseek-ai/dsh-llm": "^0.1.1-rc.2",

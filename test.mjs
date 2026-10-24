@@ -49,7 +49,6 @@ import {
   resumeAndDream,
   dreamSweepOnce,
   isSubagentAgent,
-  advanceDream,
   abortDream,
   recoverInterruptedDream,
   handleMemoryTurnFailure,
@@ -62,7 +61,10 @@ import {
   markWritten,
   releaseSeen,
   readSeen,
+  readInjected,
   readWritten,
+  sessionsFile,
+  buildProjectSectionText,
   getCurrentProject,
   setCurrentProject,
   backupMemoryDb,
@@ -84,6 +86,8 @@ import {
   homeDirPresets,
   resolveHomeDir,
   switchHomeDir,
+  authGate,
+  connectionAuthOf,
 } from './lib/index.js'
 
 let passed = 0
@@ -347,19 +351,31 @@ check('check gate passes after interval', dbW.claimCheckGate(0) === true)
   dbR.insert({ level: 'fact', content: '恢复后要整理的记忆', project: 'dsh', source_session: widR, created_at: 100 })
   const steered = []
   const resumedAgent = { session: { header: { id: widR } }, steer: (m) => steered.push(m) }
-  // mock 对齐现行契约：resume 在 agents service 本体（service.resume(options)），
-  // factory 槽是 { target } 包装、其上无 resume（src/dream.ts resumeAndDream 实证）。
   const memoryChildService = { startActivation: async (spec) => ({ childId: spec.childId, result: new Promise(() => {}), dispose: async () => {} }) }
-  const ctxR = { get: (name) => name === 'subagents' ? memoryChildService : name === 'agents' ? { resume: async () => resumedAgent } : undefined }
+  // RC3 ordinary-session owner restores the complete parent; memory executes in a separate child.
+  let rawResumes = 0
+  let resolvedId
+  const ctxR = { get: (name) => {
+    if (name === 'agents') return { resume: async () => { rawResumes++; throw new Error('raw resume must not run') } }
+    if (name === 'sessionController') return { resolveAgent: async (id) => { resolvedId = id; return { agent: resumedAgent } } }
+    if (name === 'subagents') return memoryChildService
+    return undefined
+  } }
   await resumeAndDream(ctxR, widR, wsR, '.dsh-meow', undefined, cfgR)
-  check('resume: agent restored → dream child started (lease held)', dbR.getDreamLease(widR) !== null)
+  check('resume: isolated dream child started (no parent steer; lease held)', steered.length === 0 && dbR.getDreamLease(widR) !== null)
+  check('resume: ordinary-session owner receives the exact id', resolvedId === widR)
+  check('resume: raw factory is never called', rawResumes === 0)
+  const unavailableId = 'win-resume-no-owner'
+  dbR.touchWindow(unavailableId, wsR, Date.now() - 4 * 3600_000)
+  await resumeAndDream({ get: () => undefined }, unavailableId, wsR, '.dsh-meow', undefined, cfgR)
+  check('resume: missing controller and agents service skips safely', rawResumes === 0 && dbR.getDreamLease(unavailableId) === null)
 
   const wsR2 = mkdtempSync(join(tmpdir(), 'mm-resume-fail-'))
   const dbR2 = getDb(wsR2, '.dsh-meow')
   const widR2 = 'win-resume-2'
   dbR2.touchWindow(widR2, wsR2, Date.now() - 4 * 3600_000)
   dbR2.insert({ level: 'fact', content: '恢复失败窗口的记忆', project: 'dsh', source_session: widR2, created_at: 100 })
-  const ctxR2 = { get: (name) => (name === 'agents' ? { resume: async () => { throw new Error('session file gone') } } : undefined) }
+  const ctxR2 = { get: (name) => (name === 'sessionController' ? { resolveAgent: async () => ({ error: { message: 'session file gone' } }) } : undefined) }
   await resumeAndDream(ctxR2, widR2, wsR2, '.dsh-meow', undefined, cfgR)
   check('resume: failure degrades silently (no lease, no throw)', dbR2.getDreamLease(widR2) === null)
 
@@ -371,7 +387,7 @@ check('check gate passes after interval', dbW.claimCheckGate(0) === true)
   let resumeCalls = 0
   let releaseResume
   const gate = new Promise((r) => { releaseResume = r })
-  const ctxR3 = { get: (name) => (name === 'agents' ? { resume: async () => { resumeCalls++; await gate; return resumedAgent } } : undefined) }
+  const ctxR3 = { get: (name) => (name === 'sessionController' ? { resolveAgent: async () => { resumeCalls++; await gate; return { agent: resumedAgent } } } : undefined) }
   const p1 = resumeAndDream(ctxR3, widR3, wsR3, '.dsh-meow', undefined, cfgR)
   const p2 = resumeAndDream(ctxR3, widR3, wsR3, '.dsh-meow', undefined, cfgR)
   releaseResume()
@@ -385,13 +401,133 @@ check('check gate passes after interval', dbW.claimCheckGate(0) === true)
   dbR4.touchWindow(widR4, wsR4, Date.now() - 4 * 3600_000)
   dbR4.insert({ level: 'fact', content: 'not-found 退避窗口的记忆', project: 'dsh', source_session: widR4, created_at: 100 })
   let resumeCalls4 = 0
-  const ctxR4 = { get: (name) => (name === 'agents' ? { resume: async () => { resumeCalls4++; throw new Error('session "win-resume-backoff-1" not found') } } : undefined) }
+  const ctxR4 = { get: (name) => (name === 'sessionController' ? { resolveAgent: async () => { resumeCalls4++; return { error: { message: 'session "win-resume-backoff-1" not found' } } } } : undefined) }
   await resumeAndDream(ctxR4, widR4, wsR4, '.dsh-meow', undefined, cfgR)
   check('resume: not-found degrades silently (no lease)', dbR4.getDreamLease(widR4) === null && resumeCalls4 === 1)
   await resumeAndDream(ctxR4, widR4, wsR4, '.dsh-meow', undefined, cfgR)
   check('resume: not-found backed off (no retry within window)', resumeCalls4 === 1)
   dbR4.close()
   rmSync(wsR4, { recursive: true, force: true })
+}
+
+// Legacy Hosts expose agents.resume but no ordinary-session controller.
+{
+  const ws = mkdtempSync(join(tmpdir(), 'mm-legacy-resume-'))
+  const savedHome = process.env.DSH_HOME
+  process.env.DSH_HOME = join(ws, 'host-home')
+  const db = getDb(ws, '.dsh-meow')
+  const cfg = { enabled: true, idleMinutes: 180, checkMinutes: 15, suppressWindows: [], suppressLeadMinutes: 15, timeZone: 'UTC', rulesReviewDays: 2 }
+  const options = []
+  const steered = []
+  const agent = id => ({ session: { header: { id } }, steer: message => steered.push(message) })
+  const window = id => {
+    db.touchWindow(id, ws, Date.now() - 4 * 3600_000)
+    db.insert({ level: 'fact', content: 'legacy resume memory', project: 'legacy', source_session: id, created_at: 100 })
+  }
+  const legacyChildService = { startActivation: async (spec) => ({ childId: spec.childId, result: new Promise(() => {}), dispose: async () => {} }) }
+  const legacyCtx = (resume, selection) => ({ get: name => name === 'agents' ? { resume } : name === 'subagents' ? legacyChildService : name === 'agentDefaultModel' && selection ? { currentSelection: selection } : undefined })
+  try {
+    const defaultId = 'legacy-default-route'
+    window(defaultId)
+    await resumeAndDream(legacyCtx(async value => { options.push(value); return { agent: agent(defaultId), dispose() {} } }, () => ({ provider: 'deepseek-official', model: 'deepseek-flash' })), defaultId, ws, '.dsh-meow', undefined, cfg)
+    check('legacy resume: exact session id and default route passed to agents service', options[0].resumeSessionId === defaultId && options[0].agentOptions?.provider === 'deepseek-official' && options[0].agentOptions?.model === 'deepseek-flash')
+    check('legacy resume: handle unwrapped and isolated child started', steered.length === 0 && db.getDreamLease(defaultId) !== null)
+
+    const { zstdCompressSync } = await import('node:zlib')
+    for (const [root, filename] of [['sessions', 'session.v4.jsonl.zstd'], ['archived-sessions', 'session.jsonl.zstd']]) {
+      const id = root === 'sessions' ? 'legacy-log-route' : 'legacy-archive-route'
+      window(id)
+      const folder = join(process.env.DSH_HOME, root, 'project', id)
+      mkdirSync(folder, { recursive: true })
+      const event = model => JSON.stringify({ type: 'request/header', data: { header: { config: { provider: 'recorded-provider', model } } } }) + '\n'
+      // Separate zstd frames match the persisted append-only session container.
+      writeFileSync(join(folder, filename), Buffer.concat([zstdCompressSync(event('older-model')), zstdCompressSync(event('latest-model') + '{"type":"request/header"}\n')]))
+      let received
+      await resumeAndDream(legacyCtx(async value => { received = value; return agent(id) }, () => { throw new Error('default selection must not run for a recorded route') }), id, ws, '.dsh-meow', undefined, cfg)
+      check(`legacy resume: ${root} uses last valid recorded route before defaults`, received?.agentOptions?.provider === 'recorded-provider' && received?.agentOptions?.model === 'latest-model')
+      check(`legacy resume: ${root} direct agent starts dream`, db.getDreamLease(id) !== null)
+    }
+
+    const noRouteId = 'legacy-no-route'
+    window(noRouteId)
+    let noRouteOptions
+    await resumeAndDream(legacyCtx(async value => { noRouteOptions = value; return agent(noRouteId) }), noRouteId, ws, '.dsh-meow', undefined, cfg)
+    check('legacy resume: no route preserves prior bare resume behavior', noRouteOptions?.resumeSessionId === noRouteId && !('agentOptions' in noRouteOptions) && db.getDreamLease(noRouteId) !== null)
+
+    const failedId = 'legacy-not-found'
+    window(failedId)
+    let failedCalls = 0
+    const failingCtx = legacyCtx(async () => { failedCalls++; throw new Error('session not found') })
+    await resumeAndDream(failingCtx, failedId, ws, '.dsh-meow', undefined, cfg)
+    await resumeAndDream(failingCtx, failedId, ws, '.dsh-meow', undefined, cfg)
+    check('legacy resume: not-found keeps backoff and no dream lease', failedCalls === 1 && db.getDreamLease(failedId) === null)
+
+    const dedupId = 'legacy-inflight'
+    window(dedupId)
+    let release
+    const gate = new Promise(resolve => { release = resolve })
+    let calls = 0
+    const dedupCtx = legacyCtx(async () => { calls++; await gate; return agent(dedupId) })
+    const first = resumeAndDream(dedupCtx, dedupId, ws, '.dsh-meow', undefined, cfg)
+    const second = resumeAndDream(dedupCtx, dedupId, ws, '.dsh-meow', undefined, cfg)
+    release()
+    await Promise.all([first, second])
+    check('legacy resume: in-flight dedup preserves one resume and dream', calls === 1 && db.getDreamLease(dedupId) !== null)
+
+    const subagentId = 'legacy-subagent'
+    window(subagentId)
+    await resumeAndDream(legacyCtx(async () => ({ agent: { session: { header: { id: subagentId, origin: 'subagent' } } } })), subagentId, ws, '.dsh-meow', undefined, cfg)
+    check('legacy resume: subagents remain excluded from automatic dream', db.getDreamLease(subagentId) === null)
+
+    for (const throws of [false, true]) {
+      const id = `controller-error-${throws}`
+      window(id)
+      let fallbacks = 0
+      const ctx = { get: name => name === 'sessionController' ? { resolveAgent: async () => { if (throws) throw new Error('owner unavailable'); return { error: { message: 'owner unavailable' } } } } : name === 'agents' ? { resume: async () => { fallbacks++; return agent(id) } } : undefined }
+      await resumeAndDream(ctx, id, ws, '.dsh-meow', undefined, cfg)
+      check(`resume: controller ${throws ? 'throw' : 'error result'} never invokes legacy fallback`, fallbacks === 0 && db.getDreamLease(id) === null)
+    }
+  } finally {
+    if (savedHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = savedHome
+    closeAllDbs()
+    rmSync(ws, { recursive: true, force: true })
+  }
+}
+
+// ── #59 跟进：resolveAgent 返回形状守卫——不认识的形状本周期跳过、不进永久跳过表
+//（下个 sweep 重试）；认识但不可用（{agent:undefined}）仍安全无租约 ──
+{
+  const ws = mkdtempSync(join(tmpdir(), 'mm-shape-'))
+  const savedHome = process.env.DSH_HOME
+  process.env.DSH_HOME = join(ws, 'host-home')
+  const db = getDb(ws, '.dsh-meow')
+  const cfg = { enabled: true, idleMinutes: 180, checkMinutes: 15, suppressWindows: [], suppressLeadMinutes: 15, timeZone: 'UTC', rulesReviewDays: 2 }
+  const window = (id) => {
+    db.touchWindow(id, ws, Date.now() - 4 * 3600_000)
+    db.insert({ level: 'fact', content: 'shape guard memory', project: 'dsh', source_session: id, created_at: 100 })
+  }
+  try {
+    const junkId = 'win-shape-junk'
+    window(junkId)
+    let junkCalls = 0
+    const junkCtx = { get: (name) => (name === 'sessionController' ? { resolveAgent: async () => { junkCalls++; return { totally: 'unknown' } } } : undefined) }
+    await resumeAndDream(junkCtx, junkId, ws, '.dsh-meow', undefined, cfg)
+    await resumeAndDream(junkCtx, junkId, ws, '.dsh-meow', undefined, cfg)
+    check('unrecognized shape: no lease, no dream', db.getDreamLease(junkId) === null)
+    check('unrecognized shape: retried next sweep (not permanently skipped)', junkCalls === 2, `calls=${junkCalls}`)
+
+    const undefId = 'win-shape-undef'
+    window(undefId)
+    const undefCtx = { get: (name) => (name === 'sessionController' ? { resolveAgent: async () => ({ agent: undefined }) } : undefined) }
+    await resumeAndDream(undefCtx, undefId, ws, '.dsh-meow', undefined, cfg)
+    check('recognized unusable agent: no lease', db.getDreamLease(undefId) === null)
+  } finally {
+    if (savedHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = savedHome
+    closeAllDbs()
+    rmSync(ws, { recursive: true, force: true })
+  }
 }
 
 // ── issue #36：dream 失败处理——零进展中断不静默封存、连续上限才止损、turn-failed 即时处理 ──
@@ -463,8 +599,7 @@ check('check gate passes after interval', dbW.claimCheckGate(0) === true)
   rmSync(wsF, { recursive: true, force: true })
 }
 
-// issue #36 根因：resume 组装 agentOptions（agentDefaultModel 回退源）；mock 未提供该
-// 服务且无会话日志时走裸 resume——旧测试路径行为逐字节不变（上面 v0.23.1 块即回归）。
+// The ordinary-session owner, not the memory plugin, resolves the model and preset.
 {
   const cfgR2 = { enabled: true, idleMinutes: 180, checkMinutes: 15, suppressWindows: [], suppressLeadMinutes: 15, timeZone: 'Asia/Shanghai', rulesReviewDays: 2 }
   const wsS2 = mkdtempSync(join(tmpdir(), 'mm-resume-route-'))
@@ -475,14 +610,15 @@ check('check gate passes after interval', dbW.claimCheckGate(0) === true)
   const resumedWith = []
   const agentS2 = { session: { header: { id: widS2 } }, steer: () => {} }
   const ctxS2 = {
-    get: (name) => name === 'subagents' ? { startActivation: async (spec) => ({ childId: spec.childId, result: new Promise(() => {}), dispose: async () => {} }) }
-      : name === 'agents' ? { resume: async (opts) => { resumedWith.push(opts); return agentS2 } }
-        : name === 'agentDefaultModel' ? { currentSelection: () => ({ provider: 'deepseek-official', model: 'deepseek-flash' }) } : undefined,
+    get: (name) => name === 'sessionController'
+      ? { resolveAgent: async (id) => { resumedWith.push(id); return { agent: agentS2 } } }
+      : name === 'subagents' ? { startActivation: async (spec) => ({ childId: spec.childId, result: new Promise(() => {}), dispose: async () => {} }) }
+      : name === 'agentDefaultModel'
+        ? { currentSelection: () => { throw new Error('Model selection belongs to the session owner') } }
+        : undefined,
   }
   await resumeAndDream(ctxS2, widS2, wsS2, '.dsh-meow', undefined, cfgR2)
-  check('resume: agentOptions from default selection', resumedWith.length === 1 &&
-    resumedWith[0].resumeSessionId === widS2 &&
-    resumedWith[0].agentOptions?.provider === 'deepseek-official' && resumedWith[0].agentOptions?.model === 'deepseek-flash')
+  check('resume: model selection delegated to the ordinary-session owner', resumedWith.length === 1 && resumedWith[0] === widS2)
   check('resume: dream started with route', dbS2.getDreamLease(widS2) !== null)
   dbS2.close()
   rmSync(wsS2, { recursive: true, force: true })
@@ -576,7 +712,7 @@ check('check gate passes after interval', dbW.claimCheckGate(0) === true)
   const widS2 = 'win-subagent-2'
   dbS.touchWindow(widS2, wsS, Date.now() - 4 * 3600_000)
   dbS.insert({ level: 'fact', content: '子代理恢复窗口的记忆', project: 'dsh', source_session: widS2, created_at: 100 })
-  const ctxS2 = { get: (name) => (name === 'agents' ? { resume: async () => ({ session: { header: { id: widS2, origin: 'subagent' } } }) } : undefined) }
+  const ctxS2 = { get: (name) => (name === 'sessionController' ? { resolveAgent: async () => ({ agent: { session: { header: { id: widS2, origin: 'subagent' } } } }) } : undefined) }
   await resumeAndDream(ctxS2, widS2, wsS, '.dsh-meow', undefined, cfgS)
   check('resume: subagent restored but not dreamed (no lease)', dbS.getDreamLease(widS2) === null)
 
@@ -586,7 +722,7 @@ check('check gate passes after interval', dbW.claimCheckGate(0) === true)
   dbS.touchWindow(widS2b, wsS, Date.now() - 4 * 3600_000)
   dbS.insert({ level: 'fact', content: '不可恢复句柄窗口的记忆', project: 'dsh', source_session: widS2b, created_at: 100 })
   let resumeCalls2b = 0
-  const ctxS2b = { get: (name) => (name === 'agents' ? { resume: async () => { resumeCalls2b++; return undefined } } : undefined) }
+  const ctxS2b = { get: (name) => (name === 'sessionController' ? { resolveAgent: async () => { resumeCalls2b++; return { agent: undefined } } } : undefined) }
   await resumeAndDream(ctxS2b, widS2b, wsS, '.dsh-meow', undefined, cfgS)
   check('resume: unusable agent not dreamed (no lease)', dbS.getDreamLease(widS2b) === null)
   const winIndexS2b = new Map([[widS2b, wsS]])
@@ -689,29 +825,18 @@ const et = eMsg.content.map((b) => (b.type === 'text' ? b.text : '')).join('')
 check('empty topic round hints new topic creation', et.includes('第 1/1 组 - topic记忆条目') && et.includes('很可能就是一个新topic'))
 dbE.close()
 
-// startWindowDream 抢占 + advanceDream 收尾 + 补收尾 + abortDream（租约链路）
+// Fork-only dream lease and completion are exercised by the asynchronous child cases below.
 const wsClaim = mkdtempSync(join(tmpdir(), 'mm-claim-'))
 const dbClaim = new MemoryDb(memoryDbPath(wsClaim))
 dbClaim.touchWindow('win-claim', wsClaim, Date.now())
-const agentClaim = { session: { header: { id: 'win-claim', cwd: wsClaim } }, steer: () => {} }
+const agentClaim = { session: { header: { id: 'win-claim', cwd: wsClaim } }, steer: () => { throw Error('parent must not steer') } }
 const pendingChild = { startActivation: async (spec) => ({ childId: spec.childId, result: new Promise(() => {}), dispose: async () => {} }) }
 const ctxClaim = { get: (name) => name === 'subagents' ? pendingChild : undefined }
-// topic 轮默认触发：无记忆窗口也启动（空 topic 轮让 AI 回顾建新 topic）
-check('startWindowDream: no memories still starts (topic round)', startWindowDream(ctxClaim, agentClaim, wsClaim, '.dsh-meow') === true)
-check('lease set while running', dbClaim.getDreamLease('win-claim') !== null)
-advanceDream(agentClaim, '.dsh-meow') // 仅 topic 轮 → 收尾
-check('advanceDream finishes (only topic round)', dbClaim.getDreamLease('win-claim') === null)
-check('advanceDream sets last_dream_time', dbClaim.getWindow('win-claim')?.last_dream_time !== null)
-dbClaim.insert({ level: 'fact', content: '待整理的记忆', source_session: 'win-claim' })
-check('startWindowDream: ok', startWindowDream(ctxClaim, agentClaim, wsClaim, '.dsh-meow') === true)
-check('startWindowDream: second rejected while running', startWindowDream(ctxClaim, agentClaim, wsClaim, '.dsh-meow') === false)
-check('lease set while running', dbClaim.getDreamLease('win-claim') !== null)
-advanceDream(agentClaim, '.dsh-meow') // 原子轮完成 → 推进到 topic 轮
-check('advanceDream advances to topic round', dbClaim.getDreamLease('win-claim')?.group_idx === 1)
-advanceDream(agentClaim, '.dsh-meow') // topic 轮完成 → 收尾
-check('advanceDream finishes after topic round', dbClaim.getDreamLease('win-claim') === null)
-check('advanceDream sets last_dream_time', dbClaim.getWindow('win-claim')?.last_dream_time !== null)
-
+check('startWindowDream: empty topic child starts', startWindowDream(ctxClaim, agentClaim, wsClaim) === true)
+check('startWindowDream: second claim rejected', startWindowDream(ctxClaim, agentClaim, wsClaim) === false)
+const firstOwner = dbClaim.getDreamLease('win-claim')?.owner
+abortDream(agentClaim)
+check('abortDream clears only owned lease', dbClaim.getDreamLease('win-claim') === null && typeof firstOwner === 'string')
 // fork 投递契约：各组独立 caller child，不碰 parent inbox；成功后顺序推进租约。
 {
   let resolveStart, resolveResult, disposed = 0, reserved
@@ -835,18 +960,8 @@ check('advanceDream sets last_dream_time', dbClaim.getWindow('win-claim')?.last_
   check('loop: repeated new facts stop within bounded children without false stamp', calls <= 6 && dbLoop.getDreamLease(sid) === null && dbLoop.getWindow(sid)?.last_dream_time === null, `calls=${calls}`)
   dbLoop.close()
 }
-check('startWindowDream: ok again after finish', startWindowDream(ctxClaim, agentClaim, wsClaim, '.dsh-meow') === true)
-// 模拟中断：start 后不 advance（如同进程崩溃/重载），租约过期后补收尾恢复
-dbClaim.db.prepare('UPDATE windows SET dream_progress_at = ? WHERE session_id = ?').run(Date.now() - 2 * 30 * 60_000, 'win-claim')
-const nRecover = recoverInterruptedDream(dbClaim, 'win-claim', wsClaim, '.dsh-meow')
-check('recoverInterruptedDream clears lease', dbClaim.getDreamLease('win-claim') === null && dbClaim.getWindow('win-claim')?.last_dream_time !== null && nRecover >= 0)
-// abortDream 立即收尾（用户中止）
-dbClaim.insert({ level: 'fact', content: '中止用记忆', source_session: 'win-claim' })
-dbClaim.touchWindow('win-claim', wsClaim, Date.now())
-startWindowDream(ctxClaim, agentClaim, wsClaim, '.dsh-meow')
-abortDream(agentClaim, '.dsh-meow')
-check('abortDream finalizes immediately', dbClaim.getDreamLease('win-claim') === null && dbClaim.getWindow('win-claim')?.last_dream_time !== null)
 dbClaim.close()
+closeAllDbs()
 
 // 子代理启动失败：没有 fallback 主会话投递，也不留下租约。
 const wsSteerFail = mkdtempSync(join(tmpdir(), 'mm-child-fail-'))
@@ -871,6 +986,8 @@ dbOrphan.db.prepare('UPDATE windows SET dream_progress_at = ? WHERE session_id =
 check('orphan zero-progress lease recovered without stamping', recoverInterruptedDream(dbOrphan, 'win-orphan', wsOrphan, '.dsh-meow') === 0 && dbOrphan.getDreamLease('win-orphan') === null && dbOrphan.getWindow('win-orphan')?.last_dream_time === null)
 dbOrphan.close()
 
+// Dynamic child rounds (including late atomic insertions) are tested above; the
+// retired main-turn dreamplan snapshot is intentionally not restored.
 
 // ── recall 增强：find_similar / seen 排除 ───────────────────────────────────
 const wsR = mkdtempSync(join(tmpdir(), 'mm-recall-'))
@@ -1035,6 +1152,32 @@ check('dedup same session', inj2 === null || !inj2.text.includes('3081 端口是
 setCurrentProject(ws2, 'test-session-2', 'dsh', '.dsh-meow')
 const inj3 = buildHitInjection(db2, ws2, 'test-session-2', '3081 又怎么了？', { hitTopK: 3 }, '.dsh-meow')
 check('new session gets hits', inj3 !== null && inj3.text.includes('3081 端口是喵版 dsh'))
+// #67：已注入先排除再截断——top-K 被旧命中占满时本轮补位下一名，而不是颗粒无收
+{
+  const wsH = mkdtempSync(join(tmpdir(), 'mm-hitorder-'))
+  const dbH = new MemoryDb(memoryDbPath(wsH))
+  dbH.insert({ level: 'fact', content: '喵版端口约定 3080 甲', project: null, created_at: Date.now() })
+  dbH.insert({ level: 'fact', content: '喵版端口约定 3081 乙', project: null, created_at: Date.now() })
+  const h1 = buildHitInjection(dbH, wsH, 's-hit', '喵版端口是多少', { hitTopK: 1 }, '.dsh-meow')
+  check('hit truncation: first round top-1', h1 !== null && h1.injectedIds.length === 1, JSON.stringify(h1))
+  const h2 = buildHitInjection(dbH, wsH, 's-hit', '喵版端口是多少', { hitTopK: 1 }, '.dsh-meow')
+  check('hit truncation: second round fills next candidate (#67)', h2 !== null && h2.injectedIds.length === 1 && h2.injectedIds[0] !== h1.injectedIds[0], JSON.stringify(h2))
+  const h3 = buildHitInjection(dbH, wsH, 's-hit', '喵版端口是多少', { hitTopK: 1 }, '.dsh-meow')
+  check('hit truncation: exhausted → null', h3 === null)
+  dbH.close()
+  rmSync(wsH, { recursive: true, force: true })
+}
+// #56：会话 id 含冒号（Windows 非法文件名字符）→ 文件名百分号编码，seen 读写不再 ENOENT
+{
+  const wsC = mkdtempSync(join(tmpdir(), 'mm-colon-'))
+  const colonSid = 'lark-link:dm:8ab:0'
+  const colonFile = sessionsFile(wsC, colonSid, '.dsh-meow')
+  const colonBase = colonFile.split(/[\\/]/).pop()
+  check('sessionsFile: colon id sanitized (#56)', !colonBase.includes(':') && colonBase.includes('%3A'), colonFile)
+  markInjected(wsC, colonSid, ['cid-1'], '.dsh-meow')
+  check('seen file colon id roundtrip (#56)', readInjected(wsC, colonSid, '.dsh-meow').includes('cid-1'))
+  rmSync(wsC, { recursive: true, force: true })
+}
 // reflect 消息（独立库：topic 归 dream，反思不含 topic 规则）
 const ws3 = mkdtempSync(join(tmpdir(), 'mm-reflect-'))
 const db3 = new MemoryDb(memoryDbPath(ws3))
@@ -1092,11 +1235,15 @@ check('eight tools registered', tools.length === 8 && ['memory_remember', 'memor
   .every((name) => tools.some((t) => t.name === name)), `got ${tools.map((t) => t.name).join(',')}`)
 
 // memory_home 工具：查询 / 非法 target 防误切 / 合法切换（走 switchHomeDir 真链路）
+// DSH_HOME 整块隔离（#70 起切换会写 $DSH_HOME/storages 指针，不许污染真实宿主目录）
 {
   const home = tools.find((t) => t.name === 'memory_home')
   const saved = activeHomeDir()
   const tmpH = mkdtempSync(join(tmpdir(), 'meow-home-tool-'))
   const savedReal = activeHomeDir()
+  const savedDshHome = process.env.DSH_HOME
+  process.env.DSH_HOME = join(tmpH, 'dsh-home')
+  mkdirSync(process.env.DSH_HOME, { recursive: true })
 
   const r1 = await home.execute({})
   check('memory_home: 查询模式返回当前目录与预设', String(r1.note).includes('当前全局数据目录') && String(r1.note).includes('dsh-storage'))
@@ -1114,6 +1261,20 @@ check('eight tools registered', tools.length === 8 && ['memory_remember', 'memor
   const r4 = await home.execute({ target: 'dsh-storage' })
   check('memory_home: 预设标记解析并切换', typeof r4.note === 'string' && r4.note.length > 0)
 
+  // #70：切换持久化——稳定位置指针写盘；无 env/配置时启动回落链读到它
+  setActiveHomeDir(join(tmpH, 'from3'))
+  mkdirSync(join(tmpH, 'from3'), { recursive: true })
+  writeFileSync(join(tmpH, 'from3', 'seed.txt'), 'x')
+  const r5 = await home.execute({ target: join(tmpH, 'persist-home') })
+  const pointerPath = join(tmpH, 'dsh-home', 'storages', 'meow-memory-home.json')
+  check('memory_home: 切换写稳定位置指针 (#70)', existsSync(pointerPath), r5.note)
+  check('memory_home: 指针指向新目录', JSON.parse(readFileSync(pointerPath, 'utf8')).homeDir === join(tmpH, 'persist-home'))
+  check('resolveHomeDir 回落链读到指针（env 缺省时）', resolveHomeDir(undefined) === join(tmpH, 'persist-home'))
+  rmSync(join(tmpH, 'persist-home'), { recursive: true, force: true })
+  check('指针目标已删 → 静默回平台默认', resolveHomeDir(undefined) === DEFAULT_HOME_DIR)
+
+  if (savedDshHome === undefined) delete process.env.DSH_HOME
+  else process.env.DSH_HOME = savedDshHome
   setActiveHomeDir(savedReal)
   rmSync(tmpH, { recursive: true, force: true })
 }
@@ -1146,12 +1307,40 @@ check('search hits carry real updated_at', searchResult.hits.every((h) => h.upda
 // search project/status 逗号多选（OR 语义）
 db.insert({ level: 'fact', content: '多选测试甲 独特内容', project: 'dsh', created_at: Date.now() })
 db.insert({ level: 'fact', content: '多选测试乙 独特内容', project: 'femo', created_at: Date.now() })
+const archivedRow = db.insert({ level: 'fact', content: '多选测试丙 已归档 独特内容', project: 'dsh', created_at: Date.now() })
+db.update('fact', archivedRow.id, { status: 'archived' })
 const sMulti = await searchTool.execute({ query: '多选测试', project: 'dsh,femo' }, execCtx)
 check('search project multi-select OR', sMulti.hits.some((h) => h.project === 'dsh') && sMulti.hits.some((h) => h.project === 'femo'))
 const sSingle = await searchTool.execute({ query: '多选测试', project: 'dsh' }, execCtx)
 check('search project single filter', sSingle.hits.every((h) => h.project === 'dsh' || h.project === '全局' || h.project === null || h.project === ''))
 const sStatus = await searchTool.execute({ query: '多选测试', status: 'archived,stale' }, execCtx)
 check('search status multi-select no throw', Array.isArray(sStatus.hits))
+check('search status multi-select finds archived', sStatus.hits.some((h) => h.id === archivedRow.id))
+// #68：'all' = 不过滤——archived 也可见（listSearchable 只出 active+todo-stale，archived 曾在 db 层被漏掉）
+const sAll = await searchTool.execute({ query: '多选测试', status: 'all' }, execCtx)
+check('search status=all sees archived (#68)', sAll.hits.some((h) => h.id === archivedRow.id))
+const sArch = await searchTool.execute({ query: '多选测试', status: 'archived' }, execCtx)
+check('search status=archived single filter (#68)', sArch.hits.length >= 1 && sArch.hits.some((h) => h.id === archivedRow.id) && sArch.hits.every((h) => h.id === archivedRow.id))
+
+// #51：可解释检索——explain=true 时每条命中带分项得分；默认不带
+{
+  const wsE = mkdtempSync(join(tmpdir(), 'mm-explain-'))
+  const dbE = getDb(wsE, '.dsh-meow')
+  dbE.insert({ level: 'fact', content: '解释检索测试 独特词源', project: 'dsh', created_at: Date.now() })
+  const execE = { agent: { session: { header: { cwd: wsE, id: 't-explain' } } } }
+  const withE = await searchTool.execute({ query: '解释检索测试', explain: true }, execE)
+  const hitE = withE.hits[0]
+  check('search explain=true carries breakdown (#51)', hitE !== undefined && hitE.explain !== undefined &&
+    typeof hitE.explain.bm25 === 'number' && hitE.explain.bm25 > 0 &&
+    hitE.explain.status === 'active' && hitE.explain.recencyWeight > 0, JSON.stringify(hitE))
+  check('search explain breakdown: score ≈ bm25 × recencyWeight (#51)',
+    Math.abs(hitE.explain.bm25 * hitE.explain.recencyWeight - hitE.score) < 0.02,
+    JSON.stringify({ bm25: hitE.explain.bm25, rw: hitE.explain.recencyWeight, score: hitE.score }))
+  const noE = await searchTool.execute({ query: '解释检索测试' }, execE)
+  check('search default: no explain field (#51)', noE.hits[0] !== undefined && noE.hits[0].explain === undefined)
+  dbE.close()
+  rmSync(wsE, { recursive: true, force: true })
+}
 const searchRender = searchTool.output.render({}, { note: '', hits: [{ level: 'fact', id: '0msum4ifx-bf3a-0000000000000000000000', project: 'dsh', content: 'x', keywords: ['dream', '机制'], updated_at: Date.now() - 2 * 86_400_000 }] })
 check('search shows keywords + relative time, no content', searchRender.some((b) => b.text.includes('[dsh : fact]') && b.text.includes('关于：dream, 机制') && b.text.includes('2 天前') && !b.text.includes('记忆时间戳')))
 
@@ -1205,10 +1394,44 @@ check('update keywords [] keeps unchanged', upEmpty.ok === true && JSON.stringif
 const up5 = await updateTool.execute({ id: kwId.slice(0, 8), importance: 5 }, updCtx)
 check('update importance unbounded (no clamp)', up5.ok === true && db.findById(kwId).row.importance === 5)
 
+// #62：短 id 歧义——写路径必须拒绝并列出候选，不能 findById 首条静默改错条目
+{
+  const wsA = mkdtempSync(join(tmpdir(), 'mm-ambig-'))
+  const dbA = getDb(wsA, '.dsh-meow')
+  const T = 1_700_000_000_000
+  const a1 = dbA.insert({ level: 'fact', content: '歧义条目甲 唯一内容甲', project: 'dsh', id: newId(T) }).id
+  const a2 = dbA.insert({ level: 'fact', content: '歧义条目乙 唯一内容乙', project: 'dsh', id: newId(T) }).id
+  check('ambig fixture: same-ms ids share 8-char prefix', a1.slice(0, 8) === a2.slice(0, 8) && a1 !== a2)
+  const ambigCtx = { agent: { session: { header: { cwd: wsA, id: 't-ambig' } } } }
+  const ambigErr = await updateTool.execute({ id: a1.slice(0, 8), status: 'archived' }, ambigCtx).then(() => null, (e) => String(e.message))
+  check('update ambiguous short id rejects with candidates (#62)', ambigErr !== null && ambigErr.includes('完整 id'), ambigErr)
+  check('update ambiguous leaves both untouched', dbA.findById(a1).row.status === 'active' && dbA.findById(a2).row.status === 'active')
+  const updFull = await updateTool.execute({ id: a2, status: 'archived' }, ambigCtx)
+  check('update full id unaffected by ambiguity guard', updFull.ok === true && dbA.findById(a2).row.status === 'archived')
+  dbA.close()
+  rmSync(wsA, { recursive: true, force: true })
+}
+
 // project 多值（逗号分隔）：包含判断 / 显示标签
 check('projectCovers multi-value includes', projectCovers('dsh,femo', 'femo') === true && projectCovers('dsh,femo', 'meow-eyes') === false)
 check('projectCovers global/null covers all', projectCovers('全局', 'dsh') === true && projectCovers(null, 'dsh') === true)
 check('projectLabel multi-value/global/unmarked', projectLabel('dsh,femo') === 'dsh/femo' && projectLabel('全局') === '全局' && projectLabel(null) === '未标记')
+
+// #61：project 视图按名单语义——多项目名条目在任一名单项目的视图都可见
+{
+  const wsP = mkdtempSync(join(tmpdir(), 'mm-projview-'))
+  const dbP = new MemoryDb(memoryDbPath(wsP))
+  dbP.insert({ level: 'project', content: '共享条目 内容', project: 'alpha,beta', subcategory: 'overview', created_at: Date.now() })
+  dbP.insert({ level: 'rules', content: '共享规则 内容', project: 'alpha,beta', created_at: Date.now() })
+  const tA = buildProjectSectionText(dbP, wsP, 'alpha', '.dsh-meow')
+  const tB = buildProjectSectionText(dbP, wsP, 'beta', '.dsh-meow')
+  const tC = buildProjectSectionText(dbP, wsP, 'gamma', '.dsh-meow')
+  check('project view multi-value visible from alpha (#61)', tA !== null && tA.includes('共享条目') && tA.includes('共享规则'), tA)
+  check('project view multi-value visible from beta (#61)', tB !== null && tB.includes('共享条目'))
+  check('project view not leaked to unrelated project', tC === null)
+  dbP.close()
+  rmSync(wsP, { recursive: true, force: true })
+}
 
 // 全局标记随语言包（labels.md 的 project.global）：英文包里模型写的是 "global"
 // 2026-09-19 口径修复（用户拍板）：全局 / global / null 三者都算全局——zh 包下也认 "global"
@@ -1923,6 +2146,14 @@ check('parseModelSpec blank → undefined', parseModelSpec('') === undefined && 
 
 // ── 设置页数据层：mergeConfigLayer（user 层字段级覆盖+子对象浅合并）/ validateConfigUserLayer ──
 {
+  let rootValue = { promptLang: 'en', hitTopK: 2 }
+  const rootRef = { get() { return rootValue } }
+  check('settings merge: native root reference preserves prompt language', mergeConfigLayer(rootRef, undefined).promptLang === 'en')
+  check('settings merge: native user reference is unwrapped', mergeConfigLayer({}, { get: () => ({ promptLang: 'en' }) }).promptLang === 'en')
+  const readRoot = liveConfigReader(rootRef, () => undefined, 0)
+  check('liveConfig: native root reference preserves language', readRoot().promptLang === 'en')
+  rootValue = { promptLang: 'en', hitTopK: 9 }
+  check('liveConfig: native root updates invalidate cached settings', readRoot().hitTopK === 9)
   const patch = { enabled: true, hitTopK: 2, dream: { enabled: true, idleMinutes: 180, timeZone: 'UTC' }, delegate: { model: '' } }
   const merged = mergeConfigLayer(patch, { hitTopK: 5, dream: { idleMinutes: 60 } })
   check('settings merge: top-level field overridden', merged.hitTopK === 5 && merged.enabled === true)
@@ -2279,7 +2510,9 @@ rmSync(wsNoDb, { recursive: true, force: true })
   const savedEnv = process.env.DSH_HOME
   process.env.DSH_HOME = join(tmp, 'dshhome')
   check('resolveHomeDir: dsh-storage 预设=DSH_HOME/storages/meow-memory', resolveHomeDir('dsh-storage') === join(tmp, 'dshhome', 'storages', 'meow-memory'))
-  process.env.DSH_HOME = savedEnv
+  // 直接赋 undefined 会存成字符串 "undefined"（#70 起 dshHomeDir 会把它当真值读走）
+  if (savedEnv === undefined) delete process.env.DSH_HOME
+  else process.env.DSH_HOME = savedEnv
   check('resolveHomeDir: plugin-root 预设=插件根/storage（绝对路径）', resolveHomeDir('plugin-root') === homeDirPresets()['plugin-root'] && resolve(resolveHomeDir('plugin-root')) === resolveHomeDir('plugin-root'))
   check('resolveHomeDir: 相对路径非法回落默认', resolveHomeDir('relative/path') === DEFAULT_HOME_DIR)
   check('resolveHomeDir: 用户主目录本身非法回落默认', resolveHomeDir(homedir()) === DEFAULT_HOME_DIR)
@@ -2340,6 +2573,51 @@ rmSync(wsNoDb, { recursive: true, force: true })
 
   setActiveHomeDir(savedReal)
   rmSync(tmp, { recursive: true, force: true })
+}
+
+// ── #57：webServer 直注册路由的鉴权闸（与官方 /api 同闸；smooth auth-gate 同源实现）──
+{
+  const makeRes = () => {
+    const state = { code: null, body: '' }
+    return {
+      get statusCode() { return state.code },
+      get bodyText() { return state.body },
+      writeHead(c) { state.code = c },
+      end(b) { state.body = b ?? '' },
+    }
+  }
+  const mustNotRun = () => { throw new Error('handler must not run') }
+
+  // 0.1.5+：requestRejection 语义——403/401 原样短路，undefined 放行
+  const g403 = makeRes()
+  authGate({ requestRejection: () => 403 }, mustNotRun)({}, g403)
+  check('authGate: requestRejection 403 short-circuits (#57)', g403.statusCode === 403)
+  const g401 = makeRes()
+  authGate({ requestRejection: () => 401 }, mustNotRun)({}, g401)
+  check('authGate: requestRejection 401 short-circuits (#57)', g401.statusCode === 401)
+  let ran = false
+  authGate({ requestRejection: () => undefined }, () => { ran = true })({}, makeRes())
+  check('authGate: passes through when not rejected (#57)', ran)
+  const g503 = makeRes()
+  authGate(undefined, mustNotRun)({}, g503)
+  check('authGate: missing connection service → conservative 503 (#57)', g503.statusCode === 503)
+
+  // 旧宿主（≤0.1.2）Host fence：loopback 放行；cross-site / 非 loopback 不在名单 / 异源 Origin 403
+  const legacy = (headers) => {
+    const r = makeRes()
+    let passed = false
+    authGate({ trustedHosts: ['192.168.1.10'] }, () => { passed = true })({ headers }, r)
+    return { passed, code: r.statusCode }
+  }
+  check('authGate legacy: loopback passes (#57)', legacy({ host: '127.0.0.1:19387' }).passed)
+  check('authGate legacy: cross-site 403 (#57)', legacy({ host: '127.0.0.1:19387', 'sec-fetch-site': 'cross-site', origin: 'https://evil.example' }).code === 403)
+  check('authGate legacy: non-loopback host not in list 403 (#57)', legacy({ host: 'evil.example:80' }).code === 403)
+  check('authGate legacy: trustedHosts entry passes (#57)', legacy({ host: '192.168.1.10:19387' }).passed)
+  check('authGate legacy: cross-origin origin header 403 (#57)', legacy({ host: '127.0.0.1:19387', origin: 'https://evil.example' }).code === 403)
+
+  // connectionAuthOf：属性访问优先，ctx.get 回退
+  check('connectionAuthOf: property access (#57)', connectionAuthOf({ connection: { requestRejection: () => undefined } }) !== undefined)
+  check('connectionAuthOf: ctx.get fallback (#57)', connectionAuthOf({ get: (n) => (n === 'connection' ? { requestRejection: () => 403 } : undefined) }) !== undefined)
 }
 
 console.log(`\n${passed} passed, ${failed} failed`)

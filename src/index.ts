@@ -59,6 +59,7 @@ import { migrateLegacy } from './migrate.js'
 import { buildReflectMessage, consecutiveToolSteps, PLUGIN_SOURCE, REFLECT_MARKER, scanTurn } from './reflect.js'
 import { isMeowSource } from './source.js'
 import { registerMemoryTools, setMemoryToolGate } from './tools.js'
+import { authGate, connectionAuthOf } from './auth-gate.js'
 import { resolveSlotText, setPromptLang } from './prompt-loader.js'
 
 /** 首次欢迎引导的 seen 记账 id（accessed 通道，非真实记忆 id；releaseSeen 不清除）。 */
@@ -281,10 +282,9 @@ const config = z.object({
     .default({}),
 })
 
-// 0.1.7 设置服务只收录 meta.volatile 的 Config（dsh-settings volatileForm 根检查）：
-// 不标记则「喵记忆」标签页永远 unavailable（提示文案会误导性地怪回环连接）。仓内
-// schemastery@3.18.1 的解析不含 volatile 逻辑——meta 只是宿主侧标记，config 值保持
-// 裸形状（官方新版 .volatile() 会把值包成 .get() 引用），消费端零改动；升级依赖须重验。
+// DSH settings requires a volatile root schema. Legacy parsers return a plain
+// object; current Hosts provide a get() reference. Config merging and the live
+// reader accept both shapes and track replacement values behind the reference.
 Object.assign(config.meta, { volatile: true })
 
 export { config as Config }
@@ -375,11 +375,19 @@ export function validateConfigUserLayer(value: unknown): void {
   }
 }
 
+/** Read a legacy config object or the current Host's root volatile reference. */
+function readConfigRoot(value: unknown): unknown {
+  const ref = value as { get?: () => unknown } | null | undefined
+  return ref !== null && typeof ref === 'object' && typeof ref.get === 'function' ? ref.get() : value
+}
+
 /**
  * 设置页 user 层字段级覆盖 patch config（装配配置=基线）。
  * dream/delegate 子对象做浅合并：用户只改一个子字段不丢 patch 里的其余键。
  */
 export function mergeConfigLayer(patch: unknown, user: Record<string, unknown> | undefined): unknown {
+  patch = readConfigRoot(patch)
+  user = readConfigRoot(user) as Record<string, unknown> | undefined
   // user === null：YAML 里写成空段（`meow-memory:` 后面没内容）会解析成 null，而
   // typeof null === 'object' 会漏过下面这行，随后 Object.entries(null) 抛 TypeError
   // 直接崩掉 applyInner（插件整块不启动）。防御式直通 patch 层。
@@ -699,6 +707,7 @@ export function workspaceDisabledMatch(list: readonly string[], ws: string): boo
  *  其余读取返回同一缓存对象（引用稳定，调用方可做 identity 比较）。导出供测试直调。 */
 export function liveConfigReader(patch: unknown, getSource: () => Record<string, unknown> | undefined, minIntervalMs: number): () => ResolvedConfig {
   let lastSource: Record<string, unknown> | undefined
+  let lastPatch: unknown
   let lastAt = Number.NEGATIVE_INFINITY
   let cached: ResolvedConfig | undefined
   return (): ResolvedConfig => {
@@ -706,13 +715,15 @@ export function liveConfigReader(patch: unknown, getSource: () => Record<string,
     if (cached !== undefined && now - lastAt < minIntervalMs) return cached
     let source: Record<string, unknown> | undefined
     try {
-      source = getSource()
+      source = readConfigRoot(getSource()) as Record<string, unknown> | undefined
     } catch {
       source = undefined // 源读失败按「无 user 层」处理（patch 层兜底），绝不抛进事件链
     }
-    if (cached === undefined || source !== lastSource) {
+    const currentPatch = readConfigRoot(patch)
+    if (cached === undefined || source !== lastSource || currentPatch !== lastPatch) {
       lastSource = source
-      cached = resolveConfig(mergeConfigLayer(patch, source))
+      lastPatch = currentPatch
+      cached = resolveConfig(mergeConfigLayer(currentPatch, source))
     }
     lastAt = now
     return cached
@@ -1700,6 +1711,13 @@ async function applyInner(ctx: Context, config: unknown): Promise<void> {
       | { register?: (route: { kind: 'exact'; path: string; handler: (req: unknown, res: unknown) => void }) => () => void }
       | undefined
     if (ws !== undefined && typeof ws.register === 'function') {
+      // #57：动态路由全部过鉴权闸（与官方 /api 同闸）——webServer.register 不经过
+      // dsh-client-connection 的鉴权层，裸注册曾跨站可读可写。连接服务整个缺失时
+      // 保守 503（鉴权不可用就宁可不可用）。静态资源型路由（本插件无）保持开放。
+      const connection = connectionAuthOf(ctx)
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const gated = (handler: (req: any, res: any) => void): ((req: unknown, res: unknown) => void) =>
+        authGate(connection, handler) as (req: unknown, res: unknown) => void
       const registerOne = (route: { kind: 'exact'; path: string; handler: (req: unknown, res: unknown) => void }): void => {
         try {
           routeDisposers.push(ctx.effect(() => ws.register(route)))
@@ -1710,7 +1728,7 @@ async function applyInner(ctx: Context, config: unknown): Promise<void> {
       registerOne({
         kind: 'exact',
         path: '/meow-memory/dreamed-sessions',
-        handler: (_req, res) => {
+        handler: gated((_req, res) => {
           void (async () => {
             try {
               const sessionPersistence = (ctx as { get?: (name: string) => unknown }).get?.('sessionPersistence') as
@@ -1723,12 +1741,12 @@ async function applyInner(ctx: Context, config: unknown): Promise<void> {
               writeJson(res, 500, { ok: false, error: e instanceof Error ? e.message : String(e) })
             }
           })()
-        },
+        }),
       })
       registerOne({
         kind: 'exact',
         path: '/meow-memory/dream-events',
-        handler: (req, res) => broadcast.handle(req as never, res as never),
+        handler: gated((req, res) => broadcast.handle(req as never, res as never)),
       })
       // 记忆参与门控（v0.16.0 跳过 dream → v0.30.0 三档门控，issue #38 的数据面）：
       //    - GET  /meow-memory/skip-dreams → { sessionIds, scopes }（全部已知工作区
@@ -1740,7 +1758,7 @@ async function applyInner(ctx: Context, config: unknown): Promise<void> {
       registerOne({
         kind: 'exact',
         path: '/meow-memory/skip-dreams',
-        handler: (req, res) => {
+        handler: gated((req, res) => {
           void (async () => {
             try {
               if ((req as { method?: string }).method === 'POST') {
@@ -1788,9 +1806,9 @@ async function applyInner(ctx: Context, config: unknown): Promise<void> {
               writeJson(res, 500, { ok: false, error: e instanceof Error ? e.message : String(e) })
             }
           })()
-        },
+        }),
       })
-      ctx.logger.info('meow-memory: dreamed-sessions snapshot + dream-events SSE + skip-dreams routes registered')
+      ctx.logger.info('meow-memory: dreamed-sessions snapshot + dream-events SSE + skip-dreams routes registered (behind auth gate)')
       return
     }
     if (attempt < 20) {
@@ -2009,4 +2027,5 @@ export { TaskJournal } from './task-journal.js'
 export { setMemoryTaskJournal } from './dream.js'
 export { DEFAULT_HOME_DIR, activeHomeDir, setActiveHomeDir, dshHomeDir, pluginRootDir, homeDirPresets, resolveHomeDir, switchHomeDir, type HomeDirSwitch } from './home-dir.js'
 export { setMemoryToolGate, registerMemoryTools } from './tools.js'
-export { collectDreamRounds, buildDreamMessage, windowNeedsDream, DREAM_MARKER, noteActivity, hourInTimeZone, minutesInTimeZone, isDreamSuppressed, startWindowDream, resumeAndDream, advanceDream, abortDream, recoverInterruptedDream, handleMemoryTurnFailure, dreamSweepTick, dreamCommandDefinition, isSubagentAgent, dreamSweepOnce, dreamTool, runMemoryChild, isOwnedMemoryChild, noteMemoryChildToolError, disposeMemoryChildren, type DreamConfig } from './dream.js'
+export { authGate, connectionAuthOf } from './auth-gate.js'
+export { collectDreamRounds, buildDreamMessage, windowNeedsDream, DREAM_MARKER, noteActivity, hourInTimeZone, minutesInTimeZone, isDreamSuppressed, startWindowDream, resumeAndDream, abortDream, recoverInterruptedDream, handleMemoryTurnFailure, dreamSweepTick, dreamCommandDefinition, isSubagentAgent, dreamSweepOnce, dreamTool, runMemoryChild, isOwnedMemoryChild, noteMemoryChildToolError, disposeMemoryChildren, type DreamConfig } from './dream.js'

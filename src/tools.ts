@@ -356,6 +356,7 @@ function searchTool(dir: string): ToolDefinition {
         days: { type: 'integer', minimum: 1, maximum: 3650, description: T('memory_search.param.days') },
         k: { type: 'integer', minimum: 1, maximum: 50, default: 10, description: T('memory_search.param.k') },
         content_max: { type: 'integer', minimum: 0, maximum: 5000, default: 300, description: T('memory_search.param.content_max') },
+        explain: { type: 'boolean', default: false, description: T('memory_search.param.explain') },
       },
     },
     output: {
@@ -380,6 +381,17 @@ function searchTool(dir: string): ToolDefinition {
                 project: { type: 'string', description: T('memory_search.out.hits.project') },
                 score: { type: 'number' },
                 updated_at: { type: 'number', description: T('memory_search.out.hits.updated_at') },
+                explain: {
+                  type: 'object',
+                  additionalProperties: false,
+                  required: ['bm25', 'importance', 'recencyWeight', 'status'],
+                  properties: {
+                    bm25: { type: 'number', description: T('memory_search.out.hits.explain') },
+                    importance: { type: 'number' },
+                    recencyWeight: { type: 'number' },
+                    status: { type: 'string' },
+                  },
+                },
               },
             },
           },
@@ -402,7 +414,8 @@ function searchTool(dir: string): ToolDefinition {
     },
     async execute(args: unknown, exec: ToolRunContext) {
       refuseOrThrow('read', exec)
-      const parsed = args as { query?: unknown; level?: unknown; project?: unknown; status?: unknown; days?: unknown; k?: unknown; content_max?: unknown }
+      const parsed = args as { query?: unknown; level?: unknown; project?: unknown; status?: unknown; days?: unknown; k?: unknown; content_max?: unknown; explain?: unknown }
+      const explain = parsed.explain === true
       const query = typeof parsed.query === 'string' ? parsed.query.trim() : ''
       if (!query) throw new Error('memory_search: query 必填且不能为空（例：{"query": "关键词"}）；浏览项目全貌请用 memory_project')
       const workspace = workspaceOf(exec)
@@ -432,8 +445,11 @@ function searchTool(dir: string): ToolDefinition {
         ? parsed.level.split(',').map((s) => s.trim()).filter((s): s is Level => (LEVELS as readonly string[]).includes(s))
         : (['fact', 'lesson', 'topic', 'rules'] as Level[])
       const rows = levels.flatMap((lv) => {
-        // 单一非默认 status → db 层过滤；多选 → 全量取出后 filterSearchable 过滤；默认 active（+todo stale）。
-        if (statusList.length === 1 && statusList[0] !== 'active' && statusList[0] !== 'all') return db.list(lv, { status: statusList[0] as MemoryRow['status'] })
+        // 'all' = 不过滤 → 全量直出（#68：listSearchable 只出 active+todo-stale，
+        // archived 在 db 层就被滤掉，"all" 名不符实）。单一非默认 status → db 层过滤；
+        // 多选 → 全量取出后 filterSearchable 过滤；默认 active（+todo stale）。
+        if (statusList.includes('all')) return db.list(lv)
+        if (statusList.length === 1 && statusList[0] !== 'active') return db.list(lv, { status: statusList[0] as MemoryRow['status'] })
         if (statusList.length > 1) return db.list(lv)
         return db.listSearchable(lv)
       })
@@ -453,7 +469,7 @@ function searchTool(dir: string): ToolDefinition {
       // 全量排名（分高到低）后分段选取（用户拍板 2026-08-19）：
       //   前 5 条无脑取（不排除任何记忆，含已见/本 session 建立的）；
       //   第 6 名起逐个往下，绕开已见（injected+searched）的记忆补足，保证新信息。
-      const ranked = search(query, docs, { k: docs.length })
+      const ranked = search(query, docs, { k: docs.length, explain })
       const blindCount = Math.min(5, k)
       const blind = ranked.slice(0, blindCount)
       const fresh: RankedHit[] = []
@@ -480,6 +496,18 @@ function searchTool(dir: string): ToolDefinition {
             project: row?.project ?? '',
             score: Math.round(h.score * 100) / 100,
             updated_at: h.updated_at ?? 0,
+            // 可解释检索（#51）：explain=true 时附分项得分。状态过滤是检索前的二值
+            // 过滤、不进打分——这里补 status 字段让分解完整。
+            ...(explain
+              ? {
+                  explain: {
+                    bm25: h.explain?.bm25 ?? 0,
+                    importance: row?.importance ?? 0,
+                    recencyWeight: h.explain?.recencyWeight ?? 1,
+                    status: row?.status ?? 'active',
+                  },
+                }
+              : {}),
           }
         }),
       }
@@ -707,7 +735,16 @@ function updateTool(dir: string): ToolDefinition {
       if (!workspace) throw new Error('memory_update: 无法确定工作区（会话无 cwd）')
       const db = getDb(workspace, dir)
       const sessionId = sessionIdOf(exec)
-      const found = db.findById(id)
+      // 写路径必须歧义拒绝（#62）：findById 取首条 + 拿解析出的全 id 去 update，
+      // 会绕过 db.update 内部的 LIKE 歧义守卫、静默改错条目。多命中 → 报错列候选。
+      const matches = db.findByIdAll(id)
+      if (matches.length > 1) {
+        const list = matches
+          .map((m) => `${m.level}:${m.row.id.slice(0, 8)} ${m.row.title || m.row.content.slice(0, 40)}`)
+          .join('；')
+        throw new Error(`memory_update: 短 id "${id}" 命中 ${matches.length} 条（${list}），请改用完整 id`)
+      }
+      const found = matches[0]
       if (!found) return { ok: false, id, level: '' }
       const patch: MemoryPatch = {}
       if (typeof parsed.content === 'string' && parsed.content.trim()) patch.content = parsed.content.trim()

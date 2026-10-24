@@ -459,6 +459,9 @@ function armDreamHeartbeat(sessionId: string, owner: string, workspace: string, 
       stopDreamHeartbeat(sessionId) // 库已关（热重载 dispose）/瞬时锁错误：心跳退役，绝不带崩宿主
     }
   }, DREAM_HEARTBEAT_MS)
+  // #60：心跳只为续租，不拖住宿主进程生命周期——未 unref 的定时器会让桌面端
+  // graceful teardown 失败、进程退不出去。
+  if (typeof timer === 'object' && timer !== null && typeof timer.unref === 'function') timer.unref()
   dreamHeartbeats.set(sessionId, { timer, startedAt, owner })
 }
 
@@ -575,7 +578,12 @@ export function advanceDream(agent: unknown, dir = '.dsh-meow', onDreamState?: D
     return
   }
 
-  const rounds = collectDreamRounds(db, sessionId, ws, dir, rulesReviewDays) // 重查：前序轮 archive/merge 已落地
+  // 轮次计划 = start 时快照（#69）：不重算。快照缺失（升级瞬间旧 dream 在途 / meta
+  // 丢失）回退重算，行为同旧版；正常路径下快照随 start 写入、随 finish/release 清理。
+  const storedPlan = db.getDreamMeta(`dreamplan:${sessionId}`)
+  const rounds: DreamRound[] = storedPlan !== undefined
+    ? JSON.parse(storedPlan) as DreamRound[]
+    : collectDreamRounds(db, sessionId, ws, dir, rulesReviewDays)
   const nextIdx = lease.group_idx + 1
   if (nextIdx < rounds.length) {
     // CAS 推进：多实例同收 turn-stopping 时只有一个成功，其余跳过
@@ -862,19 +870,6 @@ export function isDreamSuppressed(cfg: DreamConfig, date = new Date()): boolean 
   return false
 }
 
-// ── resume 路由恢复（issue #36 根因修复）────────────────────────────────────
-// agents.resume() 不传 agentOptions 时宿主按 {} 处理（dsh-agent-loop resumeWith:
-// options.agentOptions ?? {} → setupAndPublish → prepare）——复活出来的 agent 没有
-// provider/model：人设段的 {{model}} 严格插值直接抛错（dsh-system-prompt renderPrompt
-// 对 undefined 引用即抛，standard/ptc/cordis 预设人设 prefix 都引用 {{model}}），
-// prepareRequest 的空 route 还会二次抛（"has no provider/model"）。GUI 打开的窗口
-// 不受影响——模型是打开时由 GUI 传入的；只有重启后 agent-missing 窗口的自动 resume
-// 走空 options（#36 的「凭空失败轮」即此，宿主逐版本实证 0.1.5-rc.1 起行为一致）。
-// 修法：resume 前把路由组装好——优先恢复该会话日志里最近一次 request/header 的原
-// 路由（dream 轮延续原会话上下文，同模型才命中 prompt cache 前缀），取不到再回退
-// 部署默认选择（与宿主新建会话 dsh-api-session-controller agentOptions() 同源，只
-// 传 provider+model），仍取不到才按旧行为裸 resume（失败由 turn-failed 处理兜底）。
-
 /** 读会话持久化日志里最近一次 request/header 的路由。物理层与
  *  dsh-session-persistence-jsonl 同构（多帧 zstd 容器，逐帧解压），复用 migrate-v0
  *  的逐帧解压器；文件缺失/损坏/字段不合一律返回 null，绝不抛（调用方在 sweep 链上）。 */
@@ -941,12 +936,10 @@ function resolveResumeRoute(ctx: Context, sessionId: string): { provider: string
   return null
 }
 
-/** 进程重启后 liveAgents 清空：对满足 dream 条件的窗口按需恢复 agent。
- *  factory.resume 从 session persistence（jsonl 后端）把已有会话恢复成 live agent，
- *  与 GUI 打开会话同路径；恢复后重验全部条件再 startWindowDream（恢复耗时期间
- *  窗口状态可能已变）。失败只记日志静默降级——绝不 create 新建会话（窗口必然
- *  已有会话文件，恢复失败说明环境异常，宁可本轮不 dream 也不能造空会话）。
- *  resumeInFlight 防重入：恢复是异步的，耗时若跨过检查周期，避免重复 resume。 */
+/** Restore cold sessions through the ordinary-session owner when available, or
+ *  the route-aware agents service on legacy Hosts, then recheck dream eligibility.
+ *  Never create a replacement session on failure. The in-flight set prevents
+ *  overlapping checks from restoring the same id twice. */
 const resumeInFlight = new Set<string>()
 
 /** resume 永久失败退避（进程级）：'session not found' 的窗口短期不会复活——会话文件
@@ -992,6 +985,9 @@ export function isSubagentAgent(agent: unknown): boolean {
  *  进程重启清零：每窗口最多多 resume 一次，无害。 */
 const autoDreamSkipWindows = new Set<string>()
 
+/** resolveAgent 返回形状告警去重（进程级）：形状不认识的宿主每个窗口只记一次日志。 */
+const resumeShapeWarned = new Set<string>()
+
 export async function resumeAndDream(ctx: Context, sessionId: string, workspace: string, dir: string, onDreamState: DreamStateCallback | undefined, cfg: DreamConfig, modelSpec?: () => { provider?: string; model?: string } | undefined): Promise<void> {
   const log = (msg: string): void => dreamLog(workspace, dir, msg)
   const sid = shortSessionId(sessionId)
@@ -999,36 +995,52 @@ export async function resumeAndDream(ctx: Context, sessionId: string, workspace:
   if (resumeBackoffActive(sessionId)) return // not-found 退避期内：静默跳过
   resumeInFlight.add(sessionId)
   try {
-    // ⚠️ resume 在 agents service 本体上（service.resume(options) 内部注入 ownerCtx
-    // 并委托 factory.target.resume）——factory 槽是 { target } 包装、其上无 resume
-    // 方法（dsh-agent lib/index.js 529-561 实证）。首版写 factory.resume 恒 undefined
-    // → 全部 agent-missing 窗口 resume 静默失败（真机踩坑 2026-09-04，日志
-    // 'agent-resume-unavailable factory=yes'），重启后自动 dream 从未真正恢复过。
-    const agentsSvc = (ctx as { get?: (name: string) => unknown }).get?.('agents') as
-      | { resume?: (options: { resumeSessionId: string; agentOptions?: { provider: string; model: string } }) => Promise<unknown> }
+    // The ordinary-session owner restores model selection, the preset and its tools.
+    // Raw factory resume, even with a model, omits the preset and scoped tools.
+    const sessionsSvc = (ctx as { get?: (name: string) => unknown }).get?.('sessionController') as
+      | { resolveAgent?: (id: string) => Promise<{ agent: unknown } | { error: { message: string } }> }
       | undefined
-    if (agentsSvc === undefined || typeof agentsSvc.resume !== 'function') {
-      log(`check agent-resume-unavailable sid=${sid} service=${agentsSvc ? 'yes' : 'no'}`)
-      return
+    let agent: unknown
+    if (sessionsSvc !== undefined && typeof sessionsSvc.resolveAgent === 'function') {
+      log(`check resume owner sid=${sid} via sessionController`)
+      const resolved = await sessionsSvc.resolveAgent(sessionId) as unknown
+      const r = resolved as Record<string, unknown> | null
+      // 形状守卫：认识的返回只有 {agent} / {error} 两种。宿主版本差异给出别的形状
+      // 时绝不能落到下面 unusable-agent 分支——那会进 autoDreamSkipWindows 永久跳过，
+      // 窗口的 auto-dream 被静默禁用到进程重启且现场无从排查。记一次日志、本周期
+      // 跳过、下个 sweep 重试（不进任何缓存表）。
+      if (r === null || typeof r !== 'object' || (!('agent' in r) && !('error' in r))) {
+        if (!resumeShapeWarned.has(sessionId)) {
+          resumeShapeWarned.add(sessionId)
+          const keys = r !== null && typeof r === 'object' ? Object.keys(r).join(',') : String(r)
+          log(`check resume owner sid=${sid} 未识别的 resolveAgent 返回形状（keys=${keys}）-> 本周期跳过，不记永久跳过`)
+        }
+        return
+      }
+      if ('error' in r) throw new Error(String((r as { error?: { message?: string } }).error?.message ?? 'resolveAgent error'))
+      agent = (r as { agent?: unknown }).agent
+    } else {
+      // Legacy Hosts do not expose the ordinary-session controller as a service.
+      const agentsSvc = (ctx as { get?: (name: string) => unknown }).get?.('agents') as
+        | { resume?: (options: { resumeSessionId: string; agentOptions?: { provider: string; model: string } }) => Promise<unknown> }
+        | undefined
+      if (agentsSvc === undefined || typeof agentsSvc.resume !== 'function') {
+        log(`check agent-resume-unavailable sid=${sid} service=${agentsSvc ? 'yes' : 'no'}`)
+        return
+      }
+      const route = resolveResumeRoute(ctx, sessionId)
+      if (route === null) log(`check resume no-route sid=${sid} -> resume without agentOptions (turn-failed 兜底)`)
+      else log(`check resume route sid=${sid} provider=${route.provider} model=${route.model} source=${route.source}`)
+      const resumed = await agentsSvc.resume({
+        resumeSessionId: sessionId,
+        ...(route === null ? {} : { agentOptions: { provider: route.provider, model: route.model } }),
+      })
+      agent = (resumed as { agent?: unknown })?.agent ?? resumed
     }
-    // issue #36：空 options 的 resume 必然产生装配失败轮（{{model}} 严格插值抛错 +
-    // prepareRequest 空 route 抛）——resume 前把路由组装好；取不到才裸 resume
-    //（失败由 handleMemoryTurnFailure 释放重试兜底，不再静默盖章丢记忆）。
-    const route = resolveResumeRoute(ctx, sessionId)
-    if (route === null) log(`check resume no-route sid=${sid} -> resume without agentOptions (turn-failed 兜底)`)
-    else log(`check resume route sid=${sid} provider=${route.provider} model=${route.model} source=${route.source}`)
-    const resumed = await agentsSvc.resume({
-      resumeSessionId: sessionId,
-      ...(route === null ? {} : { agentOptions: { provider: route.provider, model: route.model } }),
-    })
-    // dsh 的 agents.resume() 返回 handle { agent, dispose }，不是 agent 本身
-    const agent = (resumed as { agent?: unknown })?.agent ?? resumed
     const header = (agent as { session?: { header?: { id?: unknown; origin?: unknown; delegationDepth?: unknown } } })
       ?.session?.header
     if (header === undefined || header === null || typeof header.id !== 'string' || header.id.length === 0) {
-      // resume resolve 但 agent 无可用 header——实测=子代理会话（dsh 对 fork 子代理的
-      // resume 返回不可用句柄）。注意主会话返回的同样是 handle，已在上面解包 .agent，
-      // 解包后仍无 header 才落到这里。标缓存：后续周期 sweep 直接跳过，不再反复 resume。
+      // An unusable identity must not start a dream or be retried by every sweep.
       autoDreamSkipWindows.add(sessionId)
       log(`check resume unusable-agent sid=${sid} -> skip`)
       return
@@ -1170,7 +1182,10 @@ export function scheduleDream(ctx: Context, cfg: DreamConfig | (() => DreamConfi
   let stopped = false
   let lastEnabled: boolean | undefined
   const arm = (minutes: number): void => {
-    if (!stopped) timer = setTimeout(tick, minutes * 60_000)
+    if (stopped) return
+    timer = setTimeout(tick, minutes * 60_000)
+    // #60：自调度链同样不阻宿主退出（dispose 仍 clearTimeout，停止语义不变）。
+    if (typeof timer === 'object' && timer !== null && typeof timer.unref === 'function') timer.unref()
   }
   const tick = (): void => {
     let c: DreamConfig | undefined
