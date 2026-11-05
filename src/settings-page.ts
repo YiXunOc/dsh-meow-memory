@@ -106,6 +106,7 @@ const FIELDS: GroupSpec[] = [
     title: 'settings.group.delegate',
     fields: [
       { key: 'model', sub: 'delegate', label: 'settings.field.delegateModel.label', type: 'str', hint: 'settings.field.delegateModel.hint', placeholder: 'settings.field.delegateModel.placeholder' },
+      { key: 'effort', sub: 'delegate', label: 'settings.field.delegateEffort.label', type: 'str', hint: 'settings.field.delegateEffort.hint', placeholder: 'settings.field.delegateEffort.placeholder' },
     ],
   },
   {
@@ -720,18 +721,47 @@ export function applySettingsPage(ctx: any, opts?: SettingsPageMountOptions): ()
   // 外壳订阅 locale，label 在投影时求值；注册必须等到 parent 宣告 slot。
   const mountWithScope = (scope: any): () => void => {
     injectSettingsCss()
-    const disposeInjection = ctx.slots.inject('settings.section', () =>
-      ctx.slots.register(
-        {
-          name: 'settings.section',
-          id: SETTINGS_NS,
-          order: 35,
-          label: () => t('settings.title'),
-          inject: (): unknown => ({ scope }),
-        },
-        MemorySettingsSection,
-      ))
+    let disposeEntry: (() => void) | null = null
+    // #86-①：外壳 ui-settings 挂载前，sidebar.settings 的 children 表还没声明
+    // settings.section——onUiLocaleChange 订阅即同步回调一次，那时注册必抛
+    // （"slot settings.section is not declared"），每次加载刷一条 error。以 inject
+    // 回调作就绪信号：外壳真正渲染该 slot 时才会调用，此前的语言回调一律跳过
+    // （真渲染会用当前语言注册，不丢文案）；就绪后的注册失败降级 info（slot 拆除
+    // 期间的竞态不该以 error 面目示人），dispose 后置空避免失败路径残留旧 disposer。
+    let slotReady = false
+    const registerSection = (): void => {
+      try {
+        disposeEntry?.()
+      } catch {
+        /* 旧条目已在卸载：继续注册新条目 */
+      }
+      disposeEntry = null
+      try {
+        disposeEntry = ctx.slots.register(
+          {
+            name: 'settings.section',
+            id: SETTINGS_NS,
+            order: 35,
+            label: () => t('settings.title'),
+            inject: (): unknown => ({ scope }),
+          },
+          MemorySettingsSection,
+        )
+      } catch (error) {
+        console.info('[meow-memory] settings.section 尚未声明，跳过本次注册（插槽就绪后由 inject 回调补挂）：',
+          error instanceof Error ? error.message : String(error))
+      }
+    }
+    const disposeInjection = ctx.slots.inject('settings.section', () => {
+      slotReady = true
+      registerSection()
+    })
+    // The target shell projects the label function dynamically; registration
+    // is deferred until the slot exists, not repeated for locale changes.
     return () => {
+      slotReady = false
+      try { disposeEntry?.() } catch { /* slot already removed */ }
+      disposeEntry = null
       try {
         disposeInjection()
       } catch {

@@ -49,7 +49,7 @@ import { PLUGIN_SOURCE } from './source.js'
 // dream 的组推进由主会话 turn-stopping 驱动：组消息 steer 进主会话（prompt、模型
 // 回应、工具调用都落主 log，折叠 UI 负责视觉收纳）。独立 fork 子代理执行体已随
 // v0.24 移除（猫猫拍板：反思/梦境永远在主窗口执行，不再提供独立执行选项）。
-// 换模型需求由 agent/request waterfall 承接（index.ts：插件轮请求覆盖模型）。
+// 换模型需求由独立 fork 子代理的 request.agentOptions 承接。
 
 /** dream 消息识别标记（turn-stopping 推进判定用）。 */
 export const DREAM_MARKER = '[meow-memory-dream]'
@@ -338,6 +338,7 @@ export function noteMemoryChildToolError(childId: string): void {
 }
 const memoryChildToolErrors = new Set<string>()
 const ownedMemoryChildren = new Set<string>()
+const memoryChildRoutes = new WeakMap<Context, Map<string, { parentId: string; route: { provider?: string; model?: string } }>>()
 const memoryTaskJournals = new WeakMap<Context, TaskJournal>()
 export function setMemoryTaskJournal(journal?: TaskJournal, ctx?: Context): void {
   if (ctx) {
@@ -357,6 +358,54 @@ function parentAnchor(parent: unknown): { parentId: string; turn?: number; ancho
 }
 
 export function isOwnedMemoryChild(id: string): boolean { return ownedMemoryChildren.has(id) }
+
+/**
+ * Arm the route for one reserved child before startActivation publishes it.
+ * The host's fork seed may contain the parent's request/header; index.ts
+ * consumes this record from agent/created before the first child prompt.
+ */
+export function armMemoryChildRoute(ctx: Context, childId: string, parentId: string | undefined, route: { provider?: string; model?: string } | undefined): void {
+  if (!parentId || (route?.provider === undefined && route?.model === undefined)) return
+  let pending = memoryChildRoutes.get(ctx)
+  if (!pending) {
+    pending = new Map()
+    memoryChildRoutes.set(ctx, pending)
+  }
+  pending.set(childId, { parentId, route: { ...route } })
+}
+
+/** Select a reserved child's route before startActivation admits its first prompt. */
+export function selectMemoryChildRoute(ctx: Context, agent: {
+  id?: string
+  options?: { provider?: string; model?: string; reasoningEffort?: string }
+  session?: { header?: { id?: string; parentSession?: string; origin?: string } }
+  model?: { current?: () => { provider: string; model: string; reasoningEffort?: string } | undefined; select?: (selection: { provider: string; model: string; reasoningEffort?: string }) => void }
+}, source: string): void {
+  const id = agent.session?.header?.id
+  if (!id) return
+  const pending = memoryChildRoutes.get(ctx)
+  const expected = pending?.get(id)
+  if (!expected) return
+  if (source !== 'startup' || agent.id !== id || agent.session?.header?.origin !== 'subagent' || agent.session.header.parentSession !== expected.parentId) {
+    throw new Error('meow-memory: reserved memory child identity mismatch')
+  }
+  const { provider, model, reasoningEffort } = agent.options ?? {}
+  if (!provider || !model || (expected.route.provider !== undefined && expected.route.provider !== provider)
+    || (expected.route.model !== undefined && expected.route.model !== model) || typeof agent.model?.select !== 'function') {
+    throw new Error('meow-memory: memory child model route unavailable')
+  }
+  const current = agent.model.current?.()
+  if (current?.provider !== provider || current.model !== model || current.reasoningEffort !== reasoningEffort) {
+    agent.model.select({ provider, model, ...(reasoningEffort === undefined ? {} : { reasoningEffort }) })
+  }
+  pending!.delete(id)
+}
+
+/** Remove a route when child publication fails or teardown races startup. */
+export function clearMemoryChildRoute(ctx: Context, childId: string): void {
+  memoryChildRoutes.get(ctx)?.delete(childId)
+}
+
 const childTasks = new Map<Context, Set<{ abort: AbortController; task: Promise<boolean>; stop: () => Promise<void> }>>()
 const dreamTasks = new Map<Context, Set<Promise<void>>>()
 const disposedChildContexts = new WeakSet<Context>()
@@ -389,6 +438,7 @@ export async function runMemoryChild(ctx: Context, parent: unknown, text: string
       recordedTask = journal.start({ ...anchor, kind: label.includes('dream') ? 'dream' : 'reflect', childId, taskId }).id
     } catch (error) { console.warn(`[meow-memory] task journal start failed: ${String(error)}`) }
   }
+  armMemoryChildRoute(ctx, childId, (parent as { id?: string; session?: { header?: { id?: string } } })?.session?.header?.id, agentOptions)
   const abort = new AbortController()
   let run: { childId: string; result: Promise<{ stopReason: string }>; dispose: () => Promise<void> } | undefined
   let disposing: Promise<void> | undefined
@@ -413,6 +463,7 @@ export async function runMemoryChild(ctx: Context, parent: unknown, text: string
       return false
     } finally {
       await stop()
+      clearMemoryChildRoute(ctx, childId)
       memoryChildToolErrors.delete(childId)
       ownedMemoryChildren.delete(childId)
     }
@@ -631,7 +682,7 @@ export function abortDream(agent: unknown, dir = '.dsh-meow', onDreamState?: Dre
 
 // ── 工具：memory_dream（手动触发本窗口 dream） ─────────────────────────────
 
-export function dreamTool(ctx: Context, dir = '.dsh-meow', onDreamState?: DreamStateCallback, rulesReviewDays: number | (() => number) = DEFAULT_RULES_REVIEW_DAYS, workspaceDisabled?: (ws: string) => boolean, modelSpec?: () => { provider?: string; model?: string } | undefined): ToolDefinition {
+export function dreamTool(ctx: Context, dir = '.dsh-meow', onDreamState?: DreamStateCallback, rulesReviewDays: number | (() => number) = DEFAULT_RULES_REVIEW_DAYS, workspaceDisabled?: (ws: string) => boolean, memoryUntrusted?: (ws: string) => boolean, modelSpec?: () => { provider?: string; model?: string } | undefined): ToolDefinition {
   return {
     name: 'memory_dream',
     description: keyedValue('tools', 'memory_dream.description'),
@@ -670,6 +721,8 @@ export function dreamTool(ctx: Context, dir = '.dsh-meow', onDreamState?: DreamS
       //（注册期传入活读取 thunk，每次手动触发现读现用）。
       // 工作区停用（#28 硬开关）：手动触发也不放行（写了也进不去，白烧 token）。
       if (workspaceDisabled?.(workspace) === true) return { ok: false, note: '该工作区已停用记忆（disabledWorkspaces 名单）：dream 不可用。' }
+      // 外部记忆库信任门（#64）：预置库未信任不整理（不读不写）。
+      if (memoryUntrusted?.(workspace) === true) return { ok: false, note: '此工作区自带未信任的外部记忆库（.dsh-meow 非本机创建）：dream 不可用。确认这是自己的项目，请让用户执行 /meow-trust。' }
       const rrd = typeof rulesReviewDays === 'function' ? rulesReviewDays() : rulesReviewDays
       const ok = startWindowDream(ctx, exec.agent, workspace, dir, onDreamState, rrd, modelSpec?.(), true)
       if (ok) return { ok, note: '整理任务已在后台启动，会话流中的任务气泡会显示进度与完成状态。' }
@@ -712,7 +765,7 @@ export interface DreamCommandDefinition {
  * command-error 明确提示未启动原因，不会把 /dream 发给模型）。
  * 注册由 index.ts 负责（ctx.get('commands') 可选服务 + 就绪重试 + ctx.effect 清理）。
  */
-export function dreamCommandDefinition(ctx: Context, dir = '.dsh-meow', onDreamState?: DreamStateCallback, rulesReviewDays: number | (() => number) = DEFAULT_RULES_REVIEW_DAYS, workspaceDisabled?: (ws: string) => boolean, modelSpec?: () => { provider?: string; model?: string } | undefined): DreamCommandDefinition {
+export function dreamCommandDefinition(ctx: Context, dir = '.dsh-meow', onDreamState?: DreamStateCallback, rulesReviewDays: number | (() => number) = DEFAULT_RULES_REVIEW_DAYS, workspaceDisabled?: (ws: string) => boolean, memoryUntrusted?: (ws: string) => boolean, modelSpec?: () => { provider?: string; model?: string } | undefined): DreamCommandDefinition {
   return {
     name: 'dream',
     description: '手动唤起一次记忆整理（dream）：逐轮回顾本窗口建立/提取过的跨会话记忆并封存。与 memory_dream 工具相同，手动触发不受峰时抑制。',
@@ -733,6 +786,10 @@ export function dreamCommandDefinition(ctx: Context, dir = '.dsh-meow', onDreamS
       // rulesReviewDays 双模式（issue #26 活配置）：每次手动触发现读现用。
       if (workspaceDisabled?.(workspace) === true) {
         return { kind: 'error', text: '该工作区已停用记忆（disabledWorkspaces 名单）：/dream 不可用。' }
+      }
+      // 外部记忆库信任门（#64）：预置库未信任不整理（不读不写）。
+      if (memoryUntrusted?.(workspace) === true) {
+        return { kind: 'error', text: '此工作区自带未信任的外部记忆库（.dsh-meow 非本机创建）：/dream 不可用。确认这是自己的项目，请先执行 /meow-trust。' }
       }
       const rrd = typeof rulesReviewDays === 'function' ? rulesReviewDays() : rulesReviewDays
       const ok = startWindowDream(ctx, agent, workspace, dir, onDreamState, rrd, modelSpec?.(), true)

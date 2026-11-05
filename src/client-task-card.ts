@@ -218,9 +218,10 @@ export function taskAnchorKey(task: MemoryTask, chat: {
 export function applyTaskCards(
   tasks: readonly MemoryTask[], chat: Parameters<typeof taskAnchorKey>[1],
   onOpen: (task: MemoryTask, body: HTMLElement) => void,
+  root?: { querySelectorAll: <T extends Element = Element>(selector: string) => NodeListOf<T> },
 ): void {
   if (typeof document === 'undefined') return
-  const containers = document.querySelectorAll<HTMLElement>('[data-chat-flow]')
+  const containers = (root ?? document).querySelectorAll<HTMLElement>('[data-chat-flow]')
   for (const container of containers) {
     const anchors = new Map(tasks.map(t => [t.id, taskAnchorKey(t, chat)]))
     for (const stale of container.querySelectorAll<HTMLElement>('[data-meow-task-card]')) {

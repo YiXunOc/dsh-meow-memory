@@ -3,8 +3,8 @@
  *
  * v0.24 起反思/梦境**永远在主窗口执行**（steer），独立 fork 子代理链路整体移除
  * （猫猫 2026-09-06 拍板：设置里不再提供"独立执行"选项，代码永远走 steer 分支）。
- * 换模型不再依赖 fork：agent/request waterfall（dsh 官方单请求换模型扩展点）在
- * 反思/梦境轮的请求上覆盖 provider/model，轮次结束自动换回主模型（index.ts 实现）。
+ * 换模型使用 fork 子代理的 request.agentOptions；子代理在首请求前由插件
+ * 通过 agent.model.select() 固定专有路由，避免 fork seed 中的主模型覆盖它。
  *
  * 本文件保留两块：
  * - parseModelSpec / AgentOptionsSpec：delegate.model（整理任务模型）配置解析，
@@ -14,7 +14,7 @@
  *   文本标记识别），绝不能删；新代码不再产生新打点。
  */
 
-/** delegate.model 配置解析结果（agent/request 覆盖只替换提供的字段）。 */
+/** delegate.model 配置解析结果（fork child route 只替换提供的字段）。 */
 export interface AgentOptionsSpec {
   provider?: string
   model?: string

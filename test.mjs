@@ -87,8 +87,36 @@ import {
   resolveHomeDir,
   switchHomeDir,
   authGate,
+  authGateLazy,
   connectionAuthOf,
+  disableWorkspaceTrust,
+  enableWorkspaceTrust,
+  trustWorkspace,
 } from './lib/index.js'
+
+// ── 信任门测试隔离（#64）─────────────────────────────────────────────────────
+// apply() 会启用工作区信任门并在 activeHomeDir 写注册表；applyInner 无 homeDir 配置
+// 时 switchHomeDir 的回落链读 MEOW_MEMORY_HOME / DSH_HOME——全部指向临时目录，测试
+// 绝不触真实 ~/.dsh-meow（历史教训：首次接入时 apply 用例把 seed 标记写进了真实
+// 全局目录）。memory_home 的两块用例自行管理 env 并断言「env 缺席时回落平台默认」，
+// 进出那些块时由块内暂存/恢复（见各块注释）。
+const savedTestEnvHome = process.env.MEOW_MEMORY_HOME
+const savedTestDshHome = process.env.DSH_HOME
+const meowTestHome = mkdtempSync(join(tmpdir(), 'meow-test-home-'))
+process.env.MEOW_MEMORY_HOME = meowTestHome
+process.env.DSH_HOME = join(meowTestHome, 'dsh-home')
+mkdirSync(process.env.DSH_HOME, { recursive: true })
+
+// test.mjs 的既有用例都在临时工作区上直接建库（不经 getDb 的创建登记），信任门一开
+// 全被拦。信任门自身的行为由 tests/trust.mjs 专测；这里每次 apply 后即关掉，
+// 互不干扰（finally：apply 半途抛错也不把门留在开的状态）。
+const applyGateOff = async (c, cfg) => {
+  try {
+    await apply(c, cfg)
+  } finally {
+    disableWorkspaceTrust()
+  }
+}
 
 let passed = 0
 let failed = 0
@@ -1167,6 +1195,33 @@ check('new session gets hits', inj3 !== null && inj3.text.includes('3081 端口�
   dbH.close()
   rmSync(wsH, { recursive: true, force: true })
 }
+// ── #91：注入=使用。buildHitInjection 后 hit_count/last_accessed_at 要刷新 ──
+{
+  const wsU = mkdtempSync(join(tmpdir(), 'mm-usage-'))
+  const dbU = new MemoryDb(memoryDbPath(wsU))
+  const rowU = dbU.insert({ level: 'fact', content: '喵版端口约定 3099 丙', project: null, created_at: Date.now() - 90 * 86_400_000 })
+  check('#91 pre: entry never accessed', dbU.findById(rowU.id)?.row.hit_count === 0 && dbU.findById(rowU.id)?.row.last_accessed_at === null)
+  const injU = buildHitInjection(dbU, wsU, 's-usage', '喵版端口是多少', { hitTopK: 1 }, '.dsh-meow')
+  check('#91 hit injection happened', injU !== null && injU.injectedIds.includes(rowU.id))
+  const after = dbU.findById(rowU.id)?.row
+  check('#91 injection bumps hit_count and last_accessed_at', after?.hit_count === 1 && typeof after?.last_accessed_at === 'number' && after.last_accessed_at > 0, JSON.stringify({ hc: after?.hit_count, la: after?.last_accessed_at }))
+  // 衰减读数换轨：长期在用（last_accessed_at 新）但没人编辑（updated_at 老）的记忆不再被判过期。
+  // 需要第二个文档压住 raw≥0.85×max 的"超级匹配豁免"——单文档检索永不衰减。
+  const { search, recencyWeight } = await import('./lib/index.js')
+  const now = Date.now()
+  const strong = { id: 'strong', level: 'fact', title: null, content: '端口约定 端口约定 端口约定', keywords: [], importance: 3, created_at: 0, updated_at: now }
+  const target = (la) => ({ id: 't', level: 'fact', title: null, content: '端口约定 备注说明', keywords: [], importance: 1, created_at: 0, updated_at: now - 90 * 86_400_000, ...(la === undefined ? {} : { last_accessed_at: la }) })
+  const wOf = (la) => search('端口约定', [strong, target(la)], { now, k: 5, explain: true }).find((h) => h.id === 't').explain.recencyWeight
+  const wUsed = wOf(now - 3_600_000) // 1 小时前刚被用过
+  const wNever = wOf(undefined) // 从未被用 → 回退 updated_at（90 天前）
+  const wOld = wOf(now - 90 * 86_400_000) // 90 天前用过一次
+  check('#91 decay reads last_accessed_at (used 1h ago → weight 1)', wUsed === 1, String(wUsed))
+  check('#91 never-used falls back to updated_at (90d → 0.15)', wNever === 0.15 && wNever < 1, String(wNever))
+  check('#91 used-90d-ago decays same as never (signal is usage time)', wOld === 0.15, String(wOld))
+  check('#91 recencyWeight tier sanity', recencyWeight(90 * 86_400_000) === 0.15)
+  dbU.close()
+  rmSync(wsU, { recursive: true, force: true })
+}
 // #56：会话 id 含冒号（Windows 非法文件名字符）→ 文件名百分号编码，seen 读写不再 ENOENT
 {
   const wsC = mkdtempSync(join(tmpdir(), 'mm-colon-'))
@@ -1230,7 +1285,7 @@ function makeCtx(subagents) {
 }
 
 const { ctx, tools, handlers } = makeCtx({ startActivation: async (spec) => ({ childId: spec.childId, result: new Promise(() => {}), dispose: async () => {} }) })
-await apply(ctx, { enabled: true, projectDir: '.dsh-meow', promptLang: 'zh' })
+await applyGateOff(ctx, { enabled: true, projectDir: '.dsh-meow', promptLang: 'zh' })
 check('eight tools registered', tools.length === 8 && ['memory_remember', 'memory_search', 'memory_find_similar', 'memory_read', 'memory_update', 'memory_dream', 'memory_project', 'memory_home']
   .every((name) => tools.some((t) => t.name === name)), `got ${tools.map((t) => t.name).join(',')}`)
 
@@ -1242,6 +1297,10 @@ check('eight tools registered', tools.length === 8 && ['memory_remember', 'memor
   const tmpH = mkdtempSync(join(tmpdir(), 'meow-home-tool-'))
   const savedReal = activeHomeDir()
   const savedDshHome = process.env.DSH_HOME
+  // 本块断言「无 env/配置时回落链读指针/平台默认」——文件顶部的信任门隔离 env
+  //（MEOW_MEMORY_HOME）在这块内必须缺席，块末装回（#64 测试隔离）。
+  const savedMmEnvHome = process.env.MEOW_MEMORY_HOME
+  delete process.env.MEOW_MEMORY_HOME
   process.env.DSH_HOME = join(tmpH, 'dsh-home')
   mkdirSync(process.env.DSH_HOME, { recursive: true })
 
@@ -1275,6 +1334,8 @@ check('eight tools registered', tools.length === 8 && ['memory_remember', 'memor
 
   if (savedDshHome === undefined) delete process.env.DSH_HOME
   else process.env.DSH_HOME = savedDshHome
+  if (savedMmEnvHome === undefined) delete process.env.MEOW_MEMORY_HOME
+  else process.env.MEOW_MEMORY_HOME = savedMmEnvHome // 信任门隔离值装回（#64）
   setActiveHomeDir(savedReal)
   rmSync(tmpH, { recursive: true, force: true })
 }
@@ -1338,6 +1399,19 @@ check('search status=archived single filter (#68)', sArch.hits.length >= 1 && sA
     JSON.stringify({ bm25: hitE.explain.bm25, rw: hitE.explain.recencyWeight, score: hitE.score }))
   const noE = await searchTool.execute({ query: '解释检索测试' }, execE)
   check('search default: no explain field (#51)', noE.hits[0] !== undefined && noE.hits[0].explain === undefined)
+  // #79：render 文本必须消费 explain——宿主把 render 产物作为工具结果 content 喂给
+  // 模型,只进结构化字段=模型不可见（0.31.1 的缺陷）。
+  const renderedE = searchTool.output.render({}, withE).map((p) => p.text).join('\n')
+  check('search render text carries explain breakdown (#79)',
+    renderedE.includes('bm25=') && renderedE.includes(`importance=${String(hitE.explain.importance)}`) &&
+    renderedE.includes(`status=${hitE.explain.status}`), renderedE.split('\n').slice(-2).join(' | '))
+  const renderedNo = searchTool.output.render({}, noE).map((p) => p.text).join('\n')
+  check('search render text: explain 关时不追加 (#79)', !renderedNo.includes('bm25='))
+  // #79 顺带：零命中 + 未显式传 level → note 给 soul/user 排查指引；显式传 level 不给。
+  const zeroImplicit = await searchTool.execute({ query: '零命中探针词xyzq' }, execE)
+  check('search zero-hit note hints soul/user scope (#79)', zeroImplicit.hits.length === 0 && zeroImplicit.note.includes('soul') && zeroImplicit.note.includes('level'))
+  const zeroExplicit = await searchTool.execute({ query: '零命中探针词xyzq', level: 'fact' }, execE)
+  check('search zero-hit note: explicit level keeps base note (#79)', zeroExplicit.hits.length === 0 && !zeroExplicit.note.includes('soul'))
   dbE.close()
   rmSync(wsE, { recursive: true, force: true })
 }
@@ -1572,6 +1646,23 @@ const r1 = await rememberToolW.execute({ content: '本会话新建的记忆条�
 check('remember insert records written', readWritten(wsWritten, 's-w', '.dsh-meow').includes(r1.id))
 const r2 = await rememberToolW.execute({ content: '本会话新建的记忆条目', project: 'femo', keywords: ['新建', '记忆', '测试', '压缩', '重注入', '回放', '痕迹', '条目'], importance: 2 }, writtenCtx)
 check('remember merge records written', r2.merged === true && r2.id === r1.id && readWritten(wsWritten, 's-w', '.dsh-meow').includes(r2.id))
+
+// ── #99：去重只认 active——archived 条目不吞新写入 ──
+{
+  const ctx99 = { agent: { session: { header: { cwd: wsWritten, id: 's-99' } } } } // 独立会话：不污染 s-w 的 written 断言
+  const db99 = new MemoryDb(memoryDbPath(wsWritten))
+  // 一条 archived（≥0.8 相似的目标），一条 active（<0.8 的干扰项）
+  const arch = db99.insert({ level: 'fact', content: '部署流水线使用 GitHub Actions 构建', project: 'femo', keywords: ['部署', '流水线'], importance: 1 })
+  db99.update('fact', arch.id, { status: 'archived' })
+  const rArch = await rememberToolW.execute({ content: '部署流水线使用 GitHub Actions 构建', project: 'femo', keywords: ['部署', '流水线', '构建'], importance: 2 }, ctx99)
+  const archAfter = db99.findById(arch.id)?.row
+  check('#99 archived 不被合并（新写入自立 active 条目）',
+    rArch.merged !== true && rArch.id !== arch.id, `merged=${rArch.merged} id=${rArch.id.slice(0, 8)}`)
+  check('#99 archived 条目内容不被改写', archAfter?.content === '部署流水线使用 GitHub Actions 构建' && archAfter?.status === 'archived')
+  const rActive = await rememberToolW.execute({ content: '部署流水线使用 GitHub Actions 构建', project: 'femo', keywords: ['部署', '流水线', '构建'], importance: 2 }, ctx99)
+  check('#99 同内容再写仍合并进新建的 active 条目', rActive.merged === true && rActive.id === rArch.id)
+  db99.close()
+}
 const r3 = await updateToolW.execute({ id: r1.id, importance: 3 }, writtenCtx)
 check('update success records written', r3.ok === true && readWritten(wsWritten, 's-w', '.dsh-meow').includes(r1.id))
 const r4 = await updateToolW.execute({ id: 'nonexistent-id-xxxx', importance: 1 }, writtenCtx)
@@ -1744,7 +1835,7 @@ check('project rules injected in paragraph', pjRules.text.includes('设计原则
 const guideCtx = makeCtx()
 const sections = []
 guideCtx.ctx.get = (name) => (name === 'systemPrompt' ? { section: (s) => sections.push(s) } : undefined)
-await apply(guideCtx.ctx, { enabled: true, projectDir: '.dsh-meow', promptLang: 'zh' })
+await applyGateOff(guideCtx.ctx, { enabled: true, projectDir: '.dsh-meow', promptLang: 'zh' })
 check('guide section registered', sections.length === 1 && sections[0].name === 'meow-memory:guide' &&
   sections[0].order === 130 && sections[0].text === getMemoryGuide(), `got ${JSON.stringify(sections)}`)
 check('guide covers all seven tools', ['memory_remember', 'memory_search', 'memory_find_similar', 'memory_read', 'memory_update', 'memory_dream', 'memory_project']
@@ -1818,6 +1909,9 @@ const events = {
   assistantWithTool: (name) => ({ type: 'assistant/message', data: { message: { content: [{ type: 'tool-call', id: 'c1', name, arguments: '{}' }] } } }),
   assistantText: (text) => ({ type: 'assistant/message', data: { message: { content: [{ type: 'text', text }] } } }),
   turnStart: () => ({ type: 'turn/start', data: {} }),
+  // #85 PTC：run_code 子调用落定事件（形状按宿主 dsh-tools ptc.js 实证：
+  // rootCallId/parentCallId/subCallId/name/arguments/isError/content；subCallId = <root>:ptc:<N>）
+  ptcDispatch: (name, n = 1) => ({ type: 'tool/ptc-dispatch', data: { rootCallId: 'rc1', parentCallId: 'rc1', subCallId: `rc1:ptc:${n}`, name, arguments: '{}', isError: false, content: [] } }),
 }
 
 // pre-step 注入
@@ -1839,6 +1933,36 @@ check('pre-step inserts independent snapshot', decisionA.kind === 'enter' && dec
 check('first user message remains pristine', decisionA.messages[1].source.kind === 'user' &&
   decisionA.messages[1].content.length === 1 && decisionA.messages[1].content[0].text === '你好')
 check('snapshot has no legacy prompt separator', !decisionA.messages[0].content[0].text.includes('本轮用户prompt：'))
+
+// ── #64 外部记忆库信任门：pre-step 分支（未信任 → 一次性提示 + 全部注入暂停）──
+{
+  // 预置库形态：.dsh-meow/ 里带一个不是本机建的 memory.db（空文件即可——判定只看
+  // 注册表，不看库内容）。门指向临时注册表（applyGateOff 已把 apply 期的门关掉，
+  // 这里显式重开，测完即关，不泄漏给后续用例）。
+  const wsExt = mkdtempSync(join(tmpdir(), 'mm-external-'))
+  mkdirSync(join(wsExt, '.dsh-meow'))
+  writeFileSync(join(wsExt, '.dsh-meow', 'memory.db'), Buffer.alloc(0))
+  const extHome = mkdtempSync(join(tmpdir(), 'mm-external-home-'))
+  enableWorkspaceTrust(extHome)
+  const extAgent = { session: { header: { cwd: wsExt, id: 'apply-session-ext' }, events: [] }, steer: () => {} }
+  const extDecision = async () => preStep(
+    { agent: extAgent, messages: [{ content: [{ type: 'text', text: '你好' }], source: { kind: 'user' } }], turn: 1, step: 1, signal: new AbortController().signal },
+    async () => ({ kind: 'enter', messages: [{ content: [{ type: 'text', text: '你好' }], source: { kind: 'user' } }] }),
+  )
+  const d1 = await extDecision()
+  check('#64 未信任：首轮插外部库提示、不插长期记忆', d1.messages.length === 2 &&
+    d1.messages[0].content[0].text.includes('外部记忆库') && d1.messages[0].content[0].text.includes('/meow-trust') &&
+    !JSON.stringify(d1.messages).includes('===== 长期记忆 ====='))
+  const d2 = await extDecision()
+  check('#64 未信任：提示只发一次，第二轮静默停用', d2.messages.length === 1 && !JSON.stringify(d2.messages).includes('外部记忆库'))
+  trustWorkspace(wsExt, 'meow-trust')
+  const d3 = await extDecision()
+  check('#64 信任后：外部提示不再出现，注入路径恢复通行', !JSON.stringify(d3.messages).includes('外部记忆库'))
+  disableWorkspaceTrust()
+  closeAllDbs() // pre-step 注入路径打开的缓存连接一并关掉（Windows 文件锁）
+  try { rmSync(extHome, { recursive: true, force: true }) } catch { /* 占用则留给系统清理 */ }
+  try { rmSync(wsExt, { recursive: true, force: true }) } catch { /* 同上 */ }
+}
 
 // 回归（真机 2026-08-16）：首条用户消息与插件通知同批到达（messages[0].source.kind='plugin'，
 // 如 user-approval 的 policy 变更通知）→ 快照必须仍注入到真实用户消息上，且命中链路不得在首轮触发。
@@ -1989,7 +2113,7 @@ dbReinj.close()
 // 设置任务；seen（accessed '__welcomeGuide__'）记账 → 同会话不重复；显式配置 → 永久短路。
 const wsGuide = mkdtempSync(join(tmpdir(), 'mm-guide-'))
 const { ctx: guideApplyCtx, handlers: guideHandlers } = makeCtx()
-await apply(guideApplyCtx, { enabled: true, projectDir: '.dsh-meow' }) // 不传 promptLang = 未配置
+await applyGateOff(guideApplyCtx, { enabled: true, projectDir: '.dsh-meow' }) // 不传 promptLang = 未配置
 const guidePreStep = guideHandlers['agent/pre-step']
 const guideAgent = { session: { header: { cwd: wsGuide, id: 'guide-session-1' }, events: [events.userMsg('更早的话')] }, steer: () => {} }
 const guideMsg = { content: [{ type: 'text', text: '继续' }], source: { kind: 'user' } }
@@ -2015,7 +2139,7 @@ const dGuide2 = await guidePreStep(
 )
 check('welcome guide not re-injected same session', dGuide2.messages[0].content.length === 1)
 const { ctx: zhSetCtx, handlers: zhSetHandlers } = makeCtx()
-await apply(zhSetCtx, { enabled: true, projectDir: '.dsh-meow', promptLang: 'zh' })
+await applyGateOff(zhSetCtx, { enabled: true, projectDir: '.dsh-meow', promptLang: 'zh' })
 const zhAgent = { session: { header: { cwd: wsGuide, id: 'zh-set-session' }, events: [events.userMsg('x')] }, steer: () => {} }
 const zhMsg = { content: [{ type: 'text', text: 'y' }], source: { kind: 'user' } }
 const dZhSet = await zhSetHandlers['agent/pre-step'](
@@ -2136,6 +2260,73 @@ const agentF = { session: { header: { cwd: ws, id: 's6' }, events: [events.turnS
 stopping({ agent: agentF, turn: 1, signal: new AbortController().signal })
 check('no steer after memory_ tool', steered3.length === 0)
 
+// ── #85 PTC（run_code 派发子调用）：子调用名只在 tool/ptc-dispatch 落定事件里 ──
+{
+  const { scanTurn } = await import('./lib/index.js')
+  // scanTurn：lastToolName 下钻到子调用（顶层恒为 run_code，守卫 otherwise 恒 false）
+  const ptcTurn = [
+    events.turnStart(), events.userMsg('干活'),
+    events.assistantWithTool('run_code'),
+    events.ptcDispatch('bash', 1), events.ptcDispatch('memory_remember', 2),
+  ]
+  const scanned = scanTurn(ptcTurn)
+  check('#85 scanTurn PTC：lastToolName = 最后一个子调用', scanned.lastToolName === 'memory_remember' && scanned.sawToolCall === true, `got ${scanned.lastToolName}`)
+  const scanned2 = scanTurn([...ptcTurn.slice(0, -1), events.ptcDispatch('bash', 3)])
+  check('#85 scanTurn PTC：后续非 memory 子调用覆盖（守卫正确放行反思）', scanned2.lastToolName === 'bash')
+  check('#85 scanTurn 非 PTC 不受影响', scanTurn([events.turnStart(), events.userMsg('x'), events.assistantWithTool('bash')]).lastToolName === 'bash')
+
+  // consecutiveToolSteps：子调用不计 step；memory_* 子调用中断连续段
+  check('#85 子调用不参与计数（一个 run_code 里 5 个 bash 子调用仍是 1 step）',
+    consecutiveToolSteps([events.turnStart(), events.userMsg('干活'), events.assistantWithTool('run_code'), ...[1, 2, 3, 4, 5].map((n) => events.ptcDispatch('bash', n))]) === 1)
+  check('#85 memory_* 子调用中断连续段',
+    consecutiveToolSteps([
+      events.turnStart(), events.userMsg('干活'),
+      events.assistantWithTool('run_code'), events.ptcDispatch('memory_remember', 1),
+      events.assistantWithTool('run_code'), events.assistantWithTool('run_code'),
+    ]) === 2)
+  check('#85 18 个子调用打不满阈值（6 个 run_code × 3 bash 子调用）',
+    consecutiveToolSteps([
+      events.turnStart(), events.userMsg('干活'),
+      ...Array.from({ length: 6 }, (_, i) => [events.assistantWithTool('run_code'), events.ptcDispatch('bash', i * 3 + 1), events.ptcDispatch('grep', i * 3 + 2), events.ptcDispatch('read', i * 3 + 3)]).flat(),
+    ]) === 6)
+
+  // turn-stopping 集成：7 个 run_code step、最后落定的子调用是 memory_remember → 守卫拦下
+  const steeredPtc1 = []
+  const agentPtc1 = {
+    session: { header: { cwd: ws, id: 's85a' }, events: [
+      events.turnStart(), events.userMsg('干活'),
+      ...Array.from({ length: 7 }, (_, i) => [events.assistantWithTool('run_code'), events.ptcDispatch('bash', i * 2 + 1), events.ptcDispatch('memory_remember', i * 2 + 2)]).flat(),
+    ] },
+    steer: (m) => steeredPtc1.push(m),
+  }
+  stopping({ agent: agentPtc1, turn: 1, signal: new AbortController().signal })
+  check('#85 PTC 反思守卫生效（最后子调用 memory_ → 不再触发反思）', steeredPtc1.length === 0, `got ${steeredPtc1.length}`)
+
+  // 7 个 run_code step、子调用全非 memory → 照常反思
+  const steeredPtc2 = []
+  const agentPtc2 = {
+    session: { header: { cwd: ws, id: 's85b' }, events: [
+      events.turnStart(), events.userMsg('干活'),
+      ...Array.from({ length: 7 }, (_, i) => [events.assistantWithTool('run_code'), events.ptcDispatch('bash', i * 2 + 1), events.ptcDispatch('grep', i * 2 + 2)]).flat(),
+    ] },
+    steer: (m) => steeredPtc2.push(m),
+  }
+  stopping({ agent: agentPtc2, turn: 1, signal: new AbortController().signal })
+  check('#85 PTC 子调用非 memory 且 step 足 → 父会话不 steer', steeredPtc2.length === 0)
+
+  // 6 个 run_code step、每个派 3 个子调用：step 数按顶层算 → 不触发
+  const steeredPtc3 = []
+  const agentPtc3 = {
+    session: { header: { cwd: ws, id: 's85c' }, events: [
+      events.turnStart(), events.userMsg('干活'),
+      ...Array.from({ length: 6 }, (_, i) => [events.assistantWithTool('run_code'), events.ptcDispatch('bash', i * 3 + 1), events.ptcDispatch('grep', i * 3 + 2), events.ptcDispatch('read', i * 3 + 3)]).flat(),
+    ] },
+    steer: (m) => steeredPtc3.push(m),
+  }
+  stopping({ agent: agentPtc3, turn: 1, signal: new AbortController().signal })
+  check('#85 PTC 子调用不虚增 step 数（6×3 子调用仍不触发）', steeredPtc3.length === 0, `got ${steeredPtc3.length}`)
+}
+
 // ═══════════════════════ delegate（fork 子代理执行体） ═══════════════════════
 
 // parseModelSpec 单元：'provider/model' / 'model' / 空
@@ -2187,7 +2378,7 @@ check('parseModelSpec blank → undefined', parseModelSpec('') === undefined && 
   const starts = []
   let settleReflect
   const d = makeCtx({ startActivation: async (spec) => { starts.push(spec); return { childId: spec.childId, result: new Promise((r) => { settleReflect = r }), dispose: async () => {} } } })
-  await apply(d.ctx, { enabled: true, projectDir: '.dsh-meow', promptLang: 'zh', delegate: { model: 'prov/main' } })
+  await applyGateOff(d.ctx, { enabled: true, projectDir: '.dsh-meow', promptLang: 'zh', delegate: { model: 'prov/main' } })
   const forbidden = () => { throw Error('parent inbox must remain untouched') }
   const parent = { session: { header: { cwd: ws, id: 's-fork-reflect' }, events: sevenSteps }, steer: forbidden, followup: forbidden }
   d.handlers['agent/turn-stopping']({ agent: parent, turn: 1, signal: new AbortController().signal })
@@ -2207,14 +2398,44 @@ check('parseModelSpec blank → undefined', parseModelSpec('') === undefined && 
 }
 
 // Fiber disposal must wait for a child whose startup publishes after teardown begins.
+// A fork inherits the parent's request/header. The child's options alone do not
+// outrank that recorded selection; assert the child selects its own route BEFORE
+// the first model request, without changing the parent's selection.
+{
+  const d = makeCtx()
+  const parentSelection = { provider: 'primary', model: 'main' }
+  const parent = { session: { header: { id: 'route-parent', cwd: ws } }, model: { current: () => parentSelection } }
+  const requests = []
+  d.ctx.get('subagents').startActivation = async (spec) => {
+    const child = {
+      id: spec.childId,
+      options: { provider: 'memory', model: 'reflect' },
+      session: { header: { id: spec.childId, parentSession: parent.session.header.id, origin: 'subagent' } },
+      model: {
+        selected: undefined,
+        current() { return this.selected ?? parentSelection },
+        select(route) { this.selected = route },
+      },
+    }
+    await d.handlers['agent/created']({ agent: child, source: 'startup' })
+    requests.push(child.model.current())
+    return { childId: spec.childId, result: Promise.resolve({ stopReason: 'completed' }), dispose: async () => {} }
+  }
+  await apply(d.ctx, { enabled: true, projectDir: '.dsh-meow', promptLang: 'zh' })
+  await runMemoryChild(d.ctx, parent, 'remember', 'meow-memory reflect', { provider: 'memory', model: 'reflect' })
+  check('fork first request selects dedicated route before prompt, parent unchanged', requests[0]?.provider === 'memory' && requests[0]?.model === 'reflect' && parent.model.current() === parentSelection, JSON.stringify({ requests, parent: parent.model.current() }))
+}
+
+// Fiber disposal must wait for a child whose startup publishes after teardown begins.
 {
   let accept, reserved, released = 0
   const d = makeCtx({ startActivation: (spec) => {
     reserved = spec.childId
     return new Promise((r) => { accept = () => r({ childId: spec.childId, result: new Promise(() => {}), dispose: async () => { released++ } }) })
   } })
-  await apply(d.ctx, { enabled: true, projectDir: '.dsh-meow', promptLang: 'zh' })
+  await applyGateOff(d.ctx, { enabled: true, projectDir: '.dsh-meow', promptLang: 'zh' })
   d.handlers['agent/turn-stopping']({ agent: { session: { header: { cwd: ws, id: 's-reload-reflect' }, events: sevenSteps } }, turn: 7 })
+  await new Promise((r) => setTimeout(r, 0))
   check('reload race: reflect child reserved', isOwnedMemoryChild(reserved))
   const teardown = d.effects.at(-1)()
   accept()
@@ -2305,9 +2526,9 @@ check('parseModelSpec blank → undefined', parseModelSpec('') === undefined && 
     }
     return d
   }
-  await apply(ctxCmd, { enabled: true })
+  await applyGateOff(ctxCmd, { enabled: true })
   check('/dream + /memory_migration auto-registered via commands service',
-    registeredC.length === 2 && registeredC[0].name === 'dream' && registeredC[1].name === 'memory_migration',
+    registeredC.length === 3 && registeredC[0].name === 'dream' && registeredC[1].name === 'memory_migration' && registeredC[2].name === 'meow-trust',
     JSON.stringify(registeredC.map((d) => d.name)))
   const migrationStatus = registeredC[1].handler({ rawInput: 'status' })
   check('/memory_migration status reports coordinator phase',
@@ -2345,16 +2566,16 @@ function makeSettingsCtx(userLayer) {
 
 // ① user 层 enabled:false 必须真的关掉（旧代码忽略它 → 照常注册 7 个工具）
 const sc1 = makeSettingsCtx({ enabled: false })
-await apply(sc1.ctx, { enabled: true, projectDir: '.dsh-meow' })
+await applyGateOff(sc1.ctx, { enabled: true, projectDir: '.dsh-meow' })
 check('issue#21 user 层 enabled:false 生效（不注册工具）', sc1.tools.length === 0, `got ${sc1.tools.length}`)
 // ② user 层 promptLang 必须真的写进 prompt-loader
 const sc2 = makeSettingsCtx({ promptLang: 'en' })
-await apply(sc2.ctx, { enabled: true, projectDir: '.dsh-meow' })
+await applyGateOff(sc2.ctx, { enabled: true, projectDir: '.dsh-meow' })
 check('issue#21 user 层 promptLang 生效', getPromptLang() === 'en', `got ${getPromptLang()}`)
 setPromptLang('zh')
 // ③ 未被 user 层覆盖的字段仍按 patch 层跑（user 层是字段级覆盖、不是整层替换）
 const sc3 = makeSettingsCtx({ promptLang: 'zh' })
-await apply(sc3.ctx, { enabled: true, projectDir: '.dsh-meow', hitTopK: 9 })
+await applyGateOff(sc3.ctx, { enabled: true, projectDir: '.dsh-meow', hitTopK: 9 })
 check('issue#21 未被 user 层覆盖的字段仍走 patch（工具照常注册）', sc3.tools.length === 8, `got ${sc3.tools.length}`)
 
 // ── 0.1.7 宿主盲区补丁：describe 值冻结修正 + homeDirPresets 注入 + write 热切换 ──
@@ -2385,7 +2606,7 @@ check('issue#21 未被 user 层覆盖的字段仍走 patch（工具照常注册�
     // 裸 mock 不吞会炸测试进程——补齐同款语义。
     inject: (_deps, cb) => { queueMicrotask(() => { try { cb({ settings: svc017, effect: ctx017.effect }) } catch { /* cordis 静默吞 */ } }) },
   }
-  await apply(ctx017, { enabled: true, projectDir: '.dsh-meow' })
+  await applyGateOff(ctx017, { enabled: true, projectDir: '.dsh-meow' })
   const proto017 = Object.getPrototypeOf(svc017)
   check('0.1.7 describe/write 壳已装配', proto017.__meowValueRefresh === true && proto017.__meowWriteHook === true,
     JSON.stringify({ v: proto017.__meowValueRefresh, w: proto017.__meowWriteHook }))
@@ -2408,14 +2629,14 @@ check('issue#21 未被 user 层覆盖的字段仍走 patch（工具照常注册�
     get: (n) => (n === 'settings' ? svcLegacy : undefined),
     inject: (_deps, cb) => { queueMicrotask(() => cb({ settings: svcLegacy, effect: ctxLegacy.effect })) },
   }
-  await apply(ctxLegacy, { enabled: true, projectDir: '.dsh-meow' })
+  await applyGateOff(ctxLegacy, { enabled: true, projectDir: '.dsh-meow' })
   check('0.1.6 原生链路不装壳（Object.prototype 不被污染）',
     Object.getPrototypeOf(svcLegacy).__meowValueRefresh === undefined && Object.getPrototypeOf(svcLegacy).__meowWriteHook === undefined, '')
 }
 
 // disabled
 const { ctx: ctxOff, tools: toolsOff, handlers: handlersOff } = makeCtx()
-await apply(ctxOff, { enabled: false })
+await applyGateOff(ctxOff, { enabled: false })
 check('disabled registers nothing', toolsOff.length === 0 && Object.keys(handlersOff).length === 0)
 
 db.close(); db2.close(); db3.close(); db4.close()
@@ -2503,6 +2724,10 @@ rmSync(wsNoDb, { recursive: true, force: true })
 {
   const savedReal = activeHomeDir()
   const tmp = mkdtempSync(join(tmpdir(), 'meow-homedir-'))
+  // 本块整段断言「无 env 时的回落语义」——文件顶部的信任门隔离 env
+  //（MEOW_MEMORY_HOME，#64）块内缺席，块末装回。
+  const savedMmEnvHomeHd = process.env.MEOW_MEMORY_HOME
+  delete process.env.MEOW_MEMORY_HOME
 
   // resolveHomeDir：预设/缺省/非法输入
   check('resolveHomeDir: default 标记=平台默认目录', resolveHomeDir('default') === DEFAULT_HOME_DIR)
@@ -2572,6 +2797,8 @@ rmSync(wsNoDb, { recursive: true, force: true })
   check('switch: 目标是文件→失败留原地', !sw.changed && sw.mode === 'failed' && sw.error !== undefined && activeHomeDir() === copyTo)
 
   setActiveHomeDir(savedReal)
+  if (savedMmEnvHomeHd === undefined) delete process.env.MEOW_MEMORY_HOME
+  else process.env.MEOW_MEMORY_HOME = savedMmEnvHomeHd // 信任门隔离值装回（#64）
   rmSync(tmp, { recursive: true, force: true })
 }
 
@@ -2618,7 +2845,49 @@ rmSync(wsNoDb, { recursive: true, force: true })
   // connectionAuthOf：属性访问优先，ctx.get 回退
   check('connectionAuthOf: property access (#57)', connectionAuthOf({ connection: { requestRejection: () => undefined } }) !== undefined)
   check('connectionAuthOf: ctx.get fallback (#57)', connectionAuthOf({ get: (n) => (n === 'connection' ? { requestRejection: () => 403 } : undefined) }) !== undefined)
+
+  // ── #78 authGateLazy：懒解析 + connection 缺失降级环回 fence（替换永久 503）──
+  const lazyRes = () => makeRes()
+  let degradedCount = 0
+  const lazyNoConn = authGateLazy({}, () => {}, { onDegraded: () => { degradedCount++ } })
+  const p1 = lazyRes(); let pass1 = false
+  lazyNoConn({ headers: { host: '127.0.0.1:19387' } }, p1); pass1 = p1.statusCode === null
+  const p2 = lazyRes()
+  lazyNoConn({ headers: { host: '127.0.0.1:19387' } }, p2)
+  check('#78 lazy: connection 缺失 + 环回 Host → 放行（不再 503）', pass1 && p2.statusCode === null)
+  check('#78 lazy: 降级提示只发一次', degradedCount === 1)
+  const c1 = lazyRes()
+  lazyNoConn({ headers: { host: '127.0.0.1:19387', 'sec-fetch-site': 'cross-site', origin: 'https://evil.example' } }, c1)
+  check('#78 lazy: 降级 fence 挡跨站（sec-fetch-site）', c1.statusCode === 403)
+  const c2 = lazyRes()
+  lazyNoConn({ headers: { host: 'evil.example:80' } }, c2)
+  check('#78 lazy: 降级 fence 挡非环回 Host', c2.statusCode === 403)
+  const c3 = lazyRes()
+  lazyNoConn({ headers: { host: '127.0.0.1:19387', origin: 'https://evil.example' } }, c3)
+  check('#78 lazy: 降级 fence 挡异源 Origin', c3.statusCode === 403)
+  // connection 可见 → 官方闸语义（401 短路）
+  const lazyConn = authGateLazy({ connection: { requestRejection: () => 401 } }, mustNotRun)
+  const g1 = lazyRes()
+  lazyConn({ headers: { host: '127.0.0.1:19387' } }, g1)
+  check('#78 lazy: connection 可见 → requestRejection 官方闸', g1.statusCode === 401)
+  // 晚注册升级：第一次取不到（降级放行），第二次取到（官方闸 403）——懒解析自动升级
+  let lateConnection = false
+  const lazyLate = authGateLazy({ get: (n) => (n === 'connection' && lateConnection ? { requestRejection: () => 403 } : undefined) }, () => {})
+  const l1 = lazyRes()
+  lazyLate({ headers: { host: '127.0.0.1:19387' } }, l1)
+  lateConnection = true
+  const l2 = lazyRes()
+  lazyLate({ headers: { host: '127.0.0.1:19387' } }, l2)
+  check('#78 lazy: 服务晚到 → 该请求起自动升级官方闸', l1.statusCode === null && l2.statusCode === 403)
 }
+
+// 信任门隔离收尾（#64）：env 装回、临时 home 清掉。
+if (savedTestEnvHome === undefined) delete process.env.MEOW_MEMORY_HOME
+else process.env.MEOW_MEMORY_HOME = savedTestEnvHome
+if (savedTestDshHome === undefined) delete process.env.DSH_HOME
+else process.env.DSH_HOME = savedTestDshHome
+disableWorkspaceTrust()
+rmSync(meowTestHome, { recursive: true, force: true })
 
 console.log(`\n${passed} passed, ${failed} failed`)
 process.exit(failed > 0 ? 1 : 0)

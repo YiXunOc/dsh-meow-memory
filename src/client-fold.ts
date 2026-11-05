@@ -107,30 +107,61 @@ function contextText(node: ChatNode): string {
  *  （waking = nextTurn claim 或 idleSteer），buildViewNode 会改标成 'turn-trigger'
  *  （界面即「收到执行请求」chip）。反思/dream prompt 正是靠 followup 触发新一轮的
  *  那条消息，实测走这条路径 —— 只认 'context' 时折叠锚点永远找不到、横条不出现
- *  （2026-10-08 本机复现）。'context' 仍保留：共享轮（宿主回退 steer、未领取）是原形状。 */
+ *  （2026-10-08 本机复现）。'context' 仍保留：共享轮（宿主回退 steer、未领取）是原形状。
+ *  #93 问题四：只认**开头 40 字符**内的标记，不做全文匹配——记忆库里只要有一条
+ *  正文提到 "[meow-memory-reflect]"（比如本 issue 的讨论被记成了记忆），全文匹配
+ *  就把整块长期记忆注入误判成反思提示词，自我毒性。真 prompt 恒以标记开头
+ *  （buildReflectMessage/buildDreamMessage 均为 `${MARKER} …`）。 */
 function isMemoryPrompt(node: ChatNode): boolean {
   if (node.kind !== 'context' && node.kind !== 'turn-trigger') return false
   const source = (node.data as ContextLike).source
   if (!isMeowSource(source)) return false
-  const text = contextText(node)
-  return text.includes(REFLECT_MARKER) || text.includes(DREAM_MARKER)
+  return promptVariantHead(contextText(node)) !== undefined
 }
 
-/** 从 prompt 文本判定轮次类型（reflect / dream）。 */
-function variantOf(node: ChatNode): FoldVariant {
-  const text = contextText(node)
-  return text.includes(DREAM_MARKER) ? 'dream' : 'reflect'
+/** 头部标记判定（#93 问题四）：trimStart 后 40 字符内含反思/dream 标记才算。
+ *  返回 undefined = 不是 memory prompt；'reflect' / 'dream' = 变体。 */
+function promptVariantHead(text: string): FoldVariant | undefined {
+  const head = text.trimStart().slice(0, 40)
+  if (head.includes(REFLECT_MARKER)) return 'reflect'
+  if (head.includes(DREAM_MARKER)) return 'dream'
+  return undefined
 }
 
-/** 统计一个工具节点的调用名（memory_remember / memory_update）。
+/** 单个 ToolCallBlock 的调用名（RunningToolCall 直取 name；ToolResultNode 取
+ *  call?.name——窗口截断时 call 可能为 null）。形状异常返回 undefined。
  *  注意：工具节点的渲染 kind 是 'tool-call'（ui-conversation 的 toolDefinition
  *  以 chatNode(context, 'tool-call', ...) 发布），不是 'tool'。 */
-function toolNameOf(node: ChatNode): string | undefined {
-  if (node.kind !== 'tool-call') return undefined
-  const root = (node.data as ToolChatData).root
-  if (root === undefined) return undefined
-  if ('name' in root) return root.name // RunningToolCall
-  return root.call?.name // ToolResultNode（窗口截断时 call 可能为 null）
+function toolNameOfBlock(block: unknown): string | undefined {
+  if (block === null || typeof block !== 'object') return undefined
+  const b = block as { name?: unknown; call?: { name?: unknown } | null }
+  if (typeof b.name === 'string') return b.name
+  if (typeof b.call?.name === 'string') return b.call.name
+  return undefined
+}
+
+/** PTC（#85）：顶层工具节点只携带根调用（PTC 会话里恒为 run_code），memory_*
+ *  子调用挂在 root.subCalls 上（宿主 ToolCallBlock 两个变体都带、递归结构、
+ *  dispatch 序；子调用不单独成 chat 节点，只嵌在根卡片里）。按 callId 去重后
+ *  按名计数；形状异常静默跳过——计数在每次渲染都跑，不能炸（issue #2 同防护）。 */
+function countMemoryCalls(node: ChatNode, seen: Set<string>, counts: { remember: number; update: number }): void {
+  if (node.kind !== 'tool-call') return
+  visitCallBlock((node.data as ToolChatData).root, seen, counts)
+}
+
+function visitCallBlock(block: unknown, seen: Set<string>, counts: { remember: number; update: number }): void {
+  if (block === null || typeof block !== 'object') return
+  const b = block as { callId?: unknown; subCalls?: unknown }
+  if (typeof b.callId === 'string') {
+    if (seen.has(b.callId)) return
+    seen.add(b.callId)
+  }
+  const name = toolNameOfBlock(block)
+  if (name === 'memory_remember') counts.remember++
+  else if (name === 'memory_update') counts.update++
+  if (Array.isArray(b.subCalls)) {
+    for (const sub of b.subCalls) visitCallBlock(sub, seen, counts)
+  }
 }
 
 /** 会话键序（0.2.x 兼容，#53/#58/#72）：order 为准，再补齐未进 order 的节点。
@@ -186,7 +217,7 @@ export function computeFoldGroups(snapshot: ConversationSnapshot): FoldGroup[] {
     if (node === undefined || !isMemoryPrompt(node)) continue
     const turn = turnOf(node)
     if (turn === undefined) continue // 定位未解析（历史窗口外）：不折叠，保持可见
-    const variant = variantOf(node)
+    const variant = promptVariantHead(contextText(node)) ?? 'reflect'
     const mapKey = `${turn}:${variant}`
     if (anchors.has(mapKey)) continue
     anchors.set(mapKey, { key, turn, variant })
@@ -215,22 +246,23 @@ export function computeFoldGroups(snapshot: ConversationSnapshot): FoldGroup[] {
         return n !== undefined && n.kind !== 'user' && n.kind !== 'steering'
           && (n.kind !== 'turn-tail' || ownsTurn)
       })
-    let rememberCount = 0
-    let updateCount = 0
+    const counts = { remember: 0, update: 0 }
+    // PTC 子调用计数按 callId 全组去重（顶层节点与嵌套 subCalls 理论上不相交——
+    // 子调用只经 ptc-dispatch 事件投影进根卡片的 subCalls——去重是投影形状
+    // 演变时的保险，宁可少计不重复计）。
+    const seenCalls = new Set<string>()
     let status: FoldStatus = 'done'
     for (const k of keys) {
       const n = nodes.get(k)
       if (n === undefined) continue
-      const name = toolNameOf(n)
-      if (name === 'memory_remember') rememberCount++
-      else if (name === 'memory_update') updateCount++
+      countMemoryCalls(n, seenCalls, counts)
       if (n.kind === 'assistant') {
         const data = n.data as AssistantChatData
         if (data.status === 'running') status = 'running'
         else if (data.status === 'interrupted' && status !== 'running') status = 'interrupted'
       }
     }
-    groups.push({ id: anchor.key, variant: anchor.variant, keys, rememberCount, updateCount, status, turn: anchor.turn })
+    groups.push({ id: anchor.key, variant: anchor.variant, keys, rememberCount: counts.remember, updateCount: counts.update, status, turn: anchor.turn })
   }
   return groups
 }
@@ -267,15 +299,46 @@ export function foldLabel(group: FoldGroup, expanded: boolean): string {
   return `${arrow} ${t('fold.status.nothing', { title })}`
 }
 
-/** 渲染一个 tool 调用的详情文本：名称 + 格式化参数（JSON pretty）。 */
-export function toolCallDetail(block: { name: string; argsRaw: string }): string {
-  let args = block.argsRaw
-  try {
-    args = JSON.stringify(JSON.parse(block.argsRaw), null, 2)
-  } catch {
-    /* 非 JSON 参数原样展示 */
+/** 工具参数字段跨宿主形态容错（#86-②）：客户端投影用 argsRaw，assistant wire
+ *  记录用 arguments，部分形态是 args / input 且可为对象。缺失返回 undefined。 */
+function argsFieldOf(record: unknown): unknown {
+  if (record === null || typeof record !== 'object') return undefined
+  const s = record as { argsRaw?: unknown; arguments?: unknown; args?: unknown; input?: unknown }
+  return s.argsRaw ?? s.arguments ?? s.args ?? s.input
+}
+
+/** 参数兜底链：块自身 → root（tool-call 节点传整份 root）→ call → root.call。 */
+function toolArgsOf(record: unknown): unknown {
+  const r = record as { root?: unknown; call?: unknown } | null | undefined
+  for (const c of [record, r?.root, r?.call, (r?.root as { call?: unknown } | undefined)?.call]) {
+    const v = argsFieldOf(c)
+    if (v !== undefined) return v
   }
-  return args.length > 0 ? `${block.name}\n${args}` : block.name
+  return ''
+}
+
+/** 渲染一个 tool 调用的详情文本：名称 + 格式化参数（JSON pretty）。
+ *  #86-②：任何字段缺失/形状偏差都降级为只显示工具名，绝不抛——抛进 slot 渲染
+ *  会被外壳按槽位崩溃处理，当场拆掉整个折叠 dock（conversation.composer.dock）。 */
+export function toolCallDetail(block: { name?: unknown } & Record<string, unknown>): string {
+  const raw = toolArgsOf(block)
+  let args: string
+  if (typeof raw === 'string') {
+    args = raw
+    try {
+      args = JSON.stringify(JSON.parse(raw), null, 2)
+    } catch {
+      /* 非 JSON 参数原样展示 */
+    }
+  } else {
+    try {
+      args = raw === null || raw === undefined ? '' : (JSON.stringify(raw, null, 2) ?? '')
+    } catch {
+      args = String(raw)
+    }
+  }
+  const name = typeof block?.name === 'string' ? block.name : ''
+  return args.length > 0 ? `${name}\n${args}` : name
 }
 
 /** 从 content blocks 提取纯文本（tool result / 消息正文）。 */

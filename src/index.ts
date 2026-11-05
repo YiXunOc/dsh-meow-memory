@@ -46,6 +46,7 @@ import {
   handleMemoryTurnFailure,
   isOwnedMemoryChild,
   noteMemoryChildToolError,
+  selectMemoryChildRoute,
   runMemoryChild,
   noteActivity,
   registerLiveAgent,
@@ -59,8 +60,17 @@ import { migrateLegacy } from './migrate.js'
 import { buildReflectMessage, consecutiveToolSteps, PLUGIN_SOURCE, REFLECT_MARKER, scanTurn } from './reflect.js'
 import { isMeowSource } from './source.js'
 import { registerMemoryTools, setMemoryToolGate } from './tools.js'
-import { authGate, connectionAuthOf } from './auth-gate.js'
+import { authGateLazy } from './auth-gate.js'
 import { resolveSlotText, setPromptLang } from './prompt-loader.js'
+import {
+  enableWorkspaceTrust,
+  hasExternalNoticeShown,
+  isUntrustedMemoryWorkspace,
+  markExternalNoticeShown,
+  normalizeWorkspacePath,
+  seedTrustedWorkspaces,
+  trustCommandDefinition,
+} from './trust.js'
 
 /** 首次欢迎引导的 seen 记账 id（accessed 通道，非真实记忆 id；releaseSeen 不清除）。 */
 const WELCOME_GUIDE_SEEN_ID = '__welcomeGuide__'
@@ -271,7 +281,7 @@ const config = z.object({
     })
     .default({}),
   /** 整理任务的模型（可选换模型）。反思/梦境永远在主窗口执行（steer）——配置了
-   *  model 时在整理任务首请求前识别身份，并经 agent/request 覆盖 provider/model；
+   *  model 时在整理子代理首请求前通过 agent.model.select() 固定 provider/model；
    *  轮次结束自动换回主模型；不再提供"独立执行"开关（v0.24 移除）。 */
   delegate: z
     .object({
@@ -361,6 +371,8 @@ export function validateConfigUserLayer(value: unknown): void {
     // v0.24 移除 delegate.reflect/dream（独立执行不再可选）；历史 settings.yaml
     // user 层里残留的这两个键只忽略不报错（手编配置宽容，读取方不再消费）。
     if (ddg.model !== undefined && typeof ddg.model !== 'string') throw new Error('delegate.model 必须是字符串')
+    // #98：effort 控制 delegate 轮的 reasoningEffort——''（默认）/ 'inherit' / 任意非空值原样下发
+    if (ddg.effort !== undefined && typeof ddg.effort !== 'string') throw new Error('delegate.effort 必须是字符串')
   }
   if (v.disabledWorkspaces !== undefined) {
     if (!Array.isArray(v.disabledWorkspaces)) throw new Error('disabledWorkspaces 必须是字符串数组')
@@ -419,7 +431,7 @@ interface ResolvedConfig {
   /** undefined = 用户未配置（首次设置引导的触发信号）；运行时语言兜底 zh。 */
   promptLang: string | undefined
   dream: DreamConfig
-  delegate: { modelSpec: AgentOptionsSpec | undefined }
+  delegate: { modelSpec: AgentOptionsSpec | undefined; effort: string | undefined }
   /** 记忆库自动备份（#37）：注册期消费（dream 收尾信号侧）。 */
   backup: { enabled: boolean }
   /** 工作区停用名单（#28）：原样保留，判定时路径归一。 */
@@ -429,7 +441,7 @@ interface ResolvedConfig {
 function resolveConfig(config: unknown): ResolvedConfig {
   const c = (config ?? {}) as Partial<ResolvedConfig>
   const d = (c.dream ?? {}) as Partial<DreamConfig>
-  const dg = (c.delegate ?? {}) as { reflect?: boolean; model?: string }
+  const dg = (c.delegate ?? {}) as { reflect?: boolean; model?: string; effort?: string }
   const bk = (c.backup ?? {}) as { enabled?: boolean }
   return {
     enabled: c.enabled ?? true,
@@ -451,9 +463,14 @@ function resolveConfig(config: unknown): ResolvedConfig {
       rulesReviewDays: d.rulesReviewDays ?? DEFAULT_RULES_REVIEW_DAYS,
     },
     delegate: (() => {
-      // 反思/梦境永远 steer（主窗口执行，v0.24 拍板）；modelSpec 仅供 agent/request
-      // waterfall 在插件轮请求上覆盖模型（轮次结束自动换回主模型）。
-      return { modelSpec: parseModelSpec(dg.model) }
+      // Fork children inherit the parent's request/header. Select the reserved
+      // route on their own model before their first prompt; parent stays unchanged.
+      // #98：effort——undefined（'' 默认）= 覆盖时剥离主会话的 reasoningEffort
+      // （目标模型能力未知，带着 effort 会在发出前被宿主 UNSUPPORTED_REASONING_EFFORT
+      // 拒掉，dream 同组反复投递直到预算耗尽）；'inherit' = 透传主会话 effort（旧行为）；
+      // 其余非空值 = 原样下发（用户确认 delegate 模型支持时手动填，如 'high'）。
+      const effortRaw = typeof dg.effort === 'string' ? dg.effort.trim() : ''
+      return { modelSpec: parseModelSpec(dg.model), effort: effortRaw === '' ? undefined : effortRaw }
     })(),
     disabledWorkspaces: Array.isArray(c.disabledWorkspaces)
       ? c.disabledWorkspaces.map((p) => String(p).trim()).filter((p) => p.length > 0)
@@ -470,6 +487,13 @@ interface SessionHeaderLike {
   parentSession?: unknown
   /** 子代理权威标记（dsh：origin === 'subagent'）；GUI fork 的会话只有 parentSession 无 origin。 */
   origin?: unknown
+}
+
+// #71：agent/request 解析结果与要还原的模型路由（effort 只保留显式值）。
+interface ModelRoute {
+  provider?: string
+  model?: string
+  reasoningEffort?: string
 }
 
 /** 工作区 = 会话 cwd（项目根）；目录名 projectDir 单独下传给各模块（防双拼）。 */
@@ -691,12 +715,6 @@ const SETTINGS_SOURCE_WAIT_MS = 250
 const LIVE_CONFIG_KEYS = ['hitTopK', 'titleMax', 'reflect', 'reflectTurns', 'autoMigrate', 'promptLang', 'disabledWorkspaces'] as const
 const LIVE_DREAM_KEYS = ['enabled', 'idleMinutes', 'suppressWindows', 'suppressLeadMinutes', 'checkMinutes', 'timeZone', 'rulesReviewDays'] as const
 
-/** 工作区路径归一（#28 匹配口径）：斜杠统一、去尾斜杠、大小写不敏感（Windows 盘符
- *  友好）。导出供测试直调。 */
-export function normalizeWorkspacePath(p: string): string {
-  return p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
-}
-
 /** 工作区是否在停用名单（归一后精确匹配）。导出供测试直调。 */
 export function workspaceDisabledMatch(list: readonly string[], ws: string): boolean {
   const n = normalizeWorkspacePath(ws)
@@ -781,7 +799,14 @@ function hotSwitchHomeDir(ctx: Context, config: unknown, get: (() => unknown) | 
       try {
         const sw = switchHomeDir(target)
         logHomeDirSwitch(ctx, sw)
-        if (sw.changed) loadWindowIndex(resolved.projectDir ?? '.dsh-meow')
+        if (sw.changed) {
+          loadWindowIndex(resolved.projectDir ?? '.dsh-meow')
+          // 信任注册表跟着全局目录走（#64）：新目录重新启用 + 播种。新 home 里没有
+          // window-index.json 时播种为空——既有信任以新目录注册表为准（用户主动
+          // 迁目录 = 重新建立信任面，与 window-index 同语义）。
+          enableWorkspaceTrust()
+          seedTrustedWorkspaces()
+        }
       } catch {
         /* 热切换失败不影响配置保存 */
       }
@@ -1184,22 +1209,43 @@ async function applyInner(ctx: Context, config: unknown): Promise<void> {
   // Historical session scans/decompression happen only in the delayed Worker.
   // Register cleanup first so a reload cannot leave a timer or lock orphaned.
   const sessionMigration = new SessionMigrationCoordinator({ logger: ctx.logger })
+  // 工作区记忆库信任门（#64）：注册表住在全局目录（仓库作者碰不到）。先播种
+  // window-index.json 里出现过的工作区（升级前本机实际打开过 = 已知可信，老用户
+  // 零摩擦），再启用门——此后新遇到的「非本机创建 .dsh-meow」一律未信任（注入/
+  // 检索/整理/写入全停，判据与登记时机见 src/trust.ts），/meow-trust 恢复。建库
+  // 时刻的登记在 getDb（db.ts）；loadWindowIndex 只打开已存在的库、不会误建库。
+  enableWorkspaceTrust()
+  const seededTrust = seedTrustedWorkspaces()
+  if (seededTrust.listed > 0) {
+    ctx.logger.info(`meow-memory: workspace trust gate on (seeded ${seededTrust.trusted}/${seededTrust.listed} from window-index)`)
+  }
+
+  // Session scans and decompression belong exclusively to the delayed Worker.
+  // The synchronous trust seed above is independent; do not launch the legacy
+  // fire-and-forget scanner alongside the Worker.
   perf(`window-index restored ${windowIndex.size} windows`)
 
   // 工具注册 + disposer 收集：热重载/重启时旧 fiber 的工具必须注销，
   // 否则新 apply 重复注册同名工具会抛异常 → apply 中断 → 工具/手册/pre-step 全失效
   // （真机踩坑 2026-08-17：04:35 配置变更触发的 reload 后首轮注入消失）。
   const toolDisposers: Array<() => void> = []
+  // Reserved fork child route must be selected before the first request.
+  const disposeMemoryChildRoute = (ctx as unknown as { on: (event: string, listener: (payload: { agent: unknown; source: string }) => void) => () => void }).on('agent/created', ({ agent, source }) => {
+    selectMemoryChildRoute(ctx, agent as Parameters<typeof selectMemoryChildRoute>[1], source)
+  })
+  if (typeof disposeMemoryChildRoute === 'function') toolDisposers.push(disposeMemoryChildRoute)
   // 记忆门控判定器（issue #38/#28）：工具层经 setMemoryToolGate 读取（活配置闭包）。
   // 写档的整理轮豁免 = isPluginTurn（dream/reflect 指令轮的标记，本文件事件链维护）。
   setMemoryToolGate({
     refuseRead: (ws, sid) => {
       if (workspaceDisabled(ws)) return '记忆对该工作区已停用（disabledWorkspaces 名单）：memory 工具不可用，请更换工作区或调整配置。'
+      if (isUntrustedMemoryWorkspace(ws)) return '此工作区自带未信任的外部记忆库（.dsh-meow 非本机创建，#64）：memory 工具已暂停。确认这是自己的项目，请让用户执行 /meow-trust 恢复。'
       if (sid === null || !existsSync(memoryDbPath(ws, resolved.projectDir))) return null
       return getDb(ws, resolved.projectDir).getMemoryScope(sid).inject ? '此窗口已停止读入记忆（记忆参与开关）：注入与检索均已关闭。' : null
     },
     refuseWrite: (ws, sid, childId) => {
       if (workspaceDisabled(ws)) return '记忆对该工作区已停用（disabledWorkspaces 名单）：写入被拒绝。'
+      if (isUntrustedMemoryWorkspace(ws)) return '此工作区自带未信任的外部记忆库（.dsh-meow 非本机创建，#64）：写入被拒绝。确认这是自己的项目，请让用户执行 /meow-trust 恢复。'
       if (sid === null || !existsSync(memoryDbPath(ws, resolved.projectDir))) return null
       if (isPluginTurn.get(sid) === true || (childId !== null && isOwnedMemoryChild(childId))) return null // 仅自有记忆子代理豁免
       return getDb(ws, resolved.projectDir).getMemoryScope(sid).write ? '此窗口已停止写入记忆（记忆参与开关）。' : null
@@ -1232,7 +1278,7 @@ async function applyInner(ctx: Context, config: unknown): Promise<void> {
       return resolved.delegate.modelSpec
     }
   }
-  const disposeDreamTool = ctx.tools.register(dreamTool(ctx, resolved.projectDir, signalDreamState, () => resolved.dream.rulesReviewDays, workspaceDisabled, currentMemorySpec))
+  const disposeDreamTool = ctx.tools.register(dreamTool(ctx, resolved.projectDir, signalDreamState, () => resolved.dream.rulesReviewDays, workspaceDisabled, isUntrustedMemoryWorkspace, currentMemorySpec))
   if (typeof disposeDreamTool === 'function') toolDisposers.push(disposeDreamTool)
   ctx.logger.info('meow-memory: memory_remember/search/read/update + memory_dream registered')
 
@@ -1457,6 +1503,27 @@ async function applyInner(ctx: Context, config: unknown): Promise<void> {
     const userMsgs = decision.messages.filter((m: { source?: { kind?: string } }) => m.source?.kind === 'user')
     if (userMsgs.length === 0) return decision // 工具轮/纯插件消息：不注入
 
+    // 外部记忆库信任门（#64）：.dsh-meow 非本机创建且未信任 → 全部记忆路径暂停
+    //（下方重注入/首轮快照/命中链都不会走到）。首个用户消息前插一次性说明（不
+    // 读库、不算注入），给出 /meow-trust 恢复方式。信任是活检查：/meow-trust 后
+    // 下一轮即恢复正常注入，无需重启。提示记账在全局注册表（工作区文件可预置，
+    // 不能当标记）。
+    if (ws !== null && isUntrustedMemoryWorkspace(ws)) {
+      if (!hasExternalNoticeShown(ws)) {
+        markExternalNoticeShown(ws)
+        try {
+          const notice = resolveSlotText('external-memory-notice')
+          const rewritten = [...decision.messages]
+          rewritten.splice(rewritten.indexOf(userMsgs[0]), 0, createMemoryNoticeMessage(notice))
+          ctx.logger.info('meow-memory: external memory library detected — paused until /meow-trust')
+          return { ...decision, messages: rewritten }
+        } catch {
+          /* 提示失败不阻塞：按无提示停用处理 */
+        }
+      }
+      return decision
+    }
+
     // 记忆门控（issue #38/#28）：本窗口「停止读入」或工作区被配置停用 → 跳过全部
     // 注入路径（重注入/首轮快照/引导/命中链）。读的入口统一在此封口。
     if (ws !== null && memoryReadOff(ws, sid)) return decision
@@ -1635,9 +1702,10 @@ async function applyInner(ctx: Context, config: unknown): Promise<void> {
 
     // 窗口/工作区整理门控（issue #38/#28）：「跳过整理」或工作区停用 → 自动反思一并
     // 挡下（手动 /dream 不受限，手动=明确意愿）。dream 轮推进在上方分支已处理，不受此守卫影响。
+    // 外部记忆库信任门（#64）：未信任的工作区连库都不该读——自动反思同挡。
     if (wsTs !== null) {
       try {
-        if (workspaceDisabled(wsTs) || (existsSync(memoryDbPath(wsTs, resolved.projectDir)) && getDb(wsTs, resolved.projectDir).getMemoryScope(sidTs).dream)) return
+        if (isUntrustedMemoryWorkspace(wsTs) || workspaceDisabled(wsTs) || (existsSync(memoryDbPath(wsTs, resolved.projectDir)) && getDb(wsTs, resolved.projectDir).getMemoryScope(sidTs).dream)) return
       } catch {
         /* 门控读失败：放行（fail-open 同风格） */
       }
@@ -1671,9 +1739,9 @@ async function applyInner(ctx: Context, config: unknown): Promise<void> {
     if (Date.now() - t0 > 20) perf(`turn-stopping slow ${Date.now() - t0}ms`)
   }
 
-  // 整理任务只在 fork 子代理上指定 agentOptions；主请求不安装 model waterfall。
-  // 3) 空闲整理（按窗口；windowIndex 记录 sessionId → workspace）。
-  const stopDream = scheduleDream(ctx, resolved.dream, resolved.projectDir, windowIndex, signalDreamState, workspaceDisabled, currentMemorySpec)
+  // Forked memory tasks use a dedicated child route; no parent model request waterfall.
+  const dreamSweepBlocked = (ws: string): boolean => workspaceDisabled(ws) || isUntrustedMemoryWorkspace(ws)
+  const stopDream = scheduleDream(ctx, resolved.dream, resolved.projectDir, windowIndex, signalDreamState, dreamSweepBlocked, currentMemorySpec)
   ctx.logger.info(
     `meow-memory: dream scheduled (idle ${resolved.dream.idleMinutes}m, suppress ${resolved.dream.suppressWindows.map((w) => `${w.start}-${w.end}`).join(' ')} lead ${resolved.dream.suppressLeadMinutes}m, every ${resolved.dream.checkMinutes}m, tz ${resolved.dream.timeZone}, rules review ${resolved.dream.rulesReviewDays}d)`,
   )
@@ -1712,12 +1780,16 @@ async function applyInner(ctx: Context, config: unknown): Promise<void> {
       | undefined
     if (ws !== undefined && typeof ws.register === 'function') {
       // #57：动态路由全部过鉴权闸（与官方 /api 同闸）——webServer.register 不经过
-      // dsh-client-connection 的鉴权层，裸注册曾跨站可读可写。连接服务整个缺失时
-      // 保守 503（鉴权不可用就宁可不可用）。静态资源型路由（本插件无）保持开放。
-      const connection = connectionAuthOf(ctx)
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const gated = (handler: (req: any, res: any) => void): ((req: unknown, res: unknown) => void) =>
-        authGate(connection, handler) as (req: unknown, res: unknown) => void
+      // dsh-client-connection 的鉴权层，裸注册曾跨站可读可写。#78 起 connection
+      // 改懒解析（0.2.x 宿主对插件 ctx 结构性不可见，注册时捕获一次=永久 503）：
+      // 每请求现取，取到走官方闸/旧版 fence，取不到降级环回 fence（跨站仍全挡），
+      // 并打一次 warn。静态资源型路由（本插件无）保持开放。
+      const gated = <R,>(handler: (req: unknown, res: R) => void): ((req: unknown, res: R) => void) =>
+        authGateLazy<R>(ctx, handler, {
+          onDegraded: () => {
+            ctx.logger.warn('meow-memory: connection 服务不可用，/meow-memory/* 路由降级为环回 fence（#78：无 cookie 认证，跨站读写仍全挡）')
+          },
+        })
       const registerOne = (route: { kind: 'exact'; path: string; handler: (req: unknown, res: unknown) => void }): void => {
         try {
           routeDisposers.push(ctx.effect(() => ws.register(route)))
@@ -1833,7 +1905,7 @@ async function applyInner(ctx: Context, config: unknown): Promise<void> {
     if (commands !== undefined && typeof commands.register === 'function') {
       const registerCommand = commands.register
       try {
-        commandDisposers.push(ctx.effect(() => registerCommand.call(commands, dreamCommandDefinition(ctx, resolved.projectDir, signalDreamState, () => resolved.dream.rulesReviewDays, workspaceDisabled, currentMemorySpec))))
+        commandDisposers.push(ctx.effect(() => registerCommand.call(commands, dreamCommandDefinition(ctx, resolved.projectDir, signalDreamState, () => resolved.dream.rulesReviewDays, workspaceDisabled, isUntrustedMemoryWorkspace, currentMemorySpec))))
         ctx.logger.info('meow-memory: /dream user command registered')
       } catch (e) {
         ctx.logger.warn(`meow-memory: /dream 命令注册失败: ${e instanceof Error ? e.message : String(e)}`)
@@ -1843,6 +1915,14 @@ async function applyInner(ctx: Context, config: unknown): Promise<void> {
         ctx.logger.info('meow-memory: /memory_migration user command registered')
       } catch (e) {
         ctx.logger.warn(`meow-memory: /memory_migration 命令注册失败: ${e instanceof Error ? e.message : String(e)}`)
+      }
+      // /meow-trust（#64）：信任当前工作区自带的记忆库。
+      // 契约（commands 可选服务 + ctx.effect 清理）；定义在 trust.ts（无 ctx 依赖）。
+      try {
+        commandDisposers.push(ctx.effect(() => commands.register(trustCommandDefinition())))
+        ctx.logger.info('meow-memory: /meow-trust user command registered')
+      } catch (e) {
+        ctx.logger.warn(`meow-memory: /meow-trust 命令注册失败: ${e instanceof Error ? e.message : String(e)}`)
       }
       return
     }
@@ -2027,5 +2107,8 @@ export { TaskJournal } from './task-journal.js'
 export { setMemoryTaskJournal } from './dream.js'
 export { DEFAULT_HOME_DIR, activeHomeDir, setActiveHomeDir, dshHomeDir, pluginRootDir, homeDirPresets, resolveHomeDir, switchHomeDir, type HomeDirSwitch } from './home-dir.js'
 export { setMemoryToolGate, registerMemoryTools } from './tools.js'
-export { authGate, connectionAuthOf } from './auth-gate.js'
-export { collectDreamRounds, buildDreamMessage, windowNeedsDream, DREAM_MARKER, noteActivity, hourInTimeZone, minutesInTimeZone, isDreamSuppressed, startWindowDream, resumeAndDream, abortDream, recoverInterruptedDream, handleMemoryTurnFailure, dreamSweepTick, dreamCommandDefinition, isSubagentAgent, dreamSweepOnce, dreamTool, runMemoryChild, isOwnedMemoryChild, noteMemoryChildToolError, disposeMemoryChildren, type DreamConfig } from './dream.js'
+export { authGate, authGateLazy, connectionAuthOf } from './auth-gate.js'
+// 信任门（#64）：normalizeWorkspacePath 原定义在本文件（#28 口径），移入 trust.ts
+// 后在此 re-export 保持既有导出面不变；其余为信任注册表 API（测试直调）。
+export { normalizeWorkspacePath, isTrustedWorkspace, isUntrustedMemoryWorkspace, trustWorkspace, registerCreatedWorkspace, hasExternalNoticeShown, markExternalNoticeShown, enableWorkspaceTrust, disableWorkspaceTrust, seedTrustedWorkspaces, trustCommandDefinition } from './trust.js'
+export { collectDreamRounds, buildDreamMessage, windowNeedsDream, DREAM_MARKER, noteActivity, hourInTimeZone, minutesInTimeZone, isDreamSuppressed, startWindowDream, resumeAndDream, advanceDream, abortDream, recoverInterruptedDream, handleMemoryTurnFailure, dreamSweepTick, dreamCommandDefinition, isSubagentAgent, dreamSweepOnce, dreamTool, runMemoryChild, isOwnedMemoryChild, noteMemoryChildToolError, disposeMemoryChildren, type DreamConfig } from './dream.js'

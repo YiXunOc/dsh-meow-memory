@@ -43,9 +43,11 @@ function assistantNode(key, loc, status) {
   return { key, kind: 'assistant', location: loc, data: { status } }
 }
 function toolNode(key, loc, name) {
+  // callId 按 key 唯一（宿主契约：callId 是调用身份，并行调用各不相同；
+  // #85 起计数按 callId 去重，夹具共用一个 id 会被误去重）
   const root = name === null
-    ? { kind: 'tool-result', callId: 'c', call: null, content: [] }
-    : { callId: 'c', name, argsRaw: '{}', turn: 1, step: 1, time: 0, subCalls: [] }
+    ? { kind: 'tool-result', callId: key, call: null, content: [] }
+    : { callId: key, name, argsRaw: '{}', turn: 1, step: 1, time: 0, subCalls: [] }
   return { key, kind: 'tool-call', location: loc, data: { root } }
 }
 function snapshot(order, nodes, getTurn) {
@@ -499,6 +501,141 @@ console.log('=== 7. 旧宿主（nodes 无 values）回归 ===')
   const groups = computeFoldGroups(s)
   check('旧宿主：照常识别与计数', groups.length === 1 && groups[0].rememberCount === 1 && groups[0].keys.length === 4)
   check('旧宿主：范围与 getTurn 一致', JSON.stringify(groups[0].keys) === JSON.stringify(['ctx-1', 'asst-1', 'tool-1', 'tail-1']))
+}
+
+// ---- 13. PTC 子调用计数（#85）：run_code 根 + 递归 subCalls，按 callId 去重 ----
+// 宿主形状（dsh-client-ui-conversation records.d.ts 实证）：ToolCallBlock 两变体
+// （RunningToolCall / ToolResultNode）都带 subCalls，递归结构、dispatch 序；
+// PTC 会话里顶层工具节点恒为 run_code，memory_* 只出现在 subCalls 里。
+console.log('=== 13. PTC subCalls 计数 ===')
+{
+  const sub = (name, callId, subCalls = []) => ({ callId, name, argsRaw: '{}', turn: 5, step: 1, time: 0, subCalls })
+  const ptcNode = (key, subCalls) => ({
+    key, kind: 'tool-call', location: turnLoc(5),
+    data: { root: { callId: key, name: 'run_code', argsRaw: '{}', turn: 5, step: 1, time: 0, subCalls } },
+  })
+  // 一个 run_code 派出 bash + 2×remember + 1×update（含一层嵌套）
+  const nodes = new Map([
+    ['ctx-1', contextNode('ctx-1', REFLECT, turnLoc(5))],
+    ['tool-rc', ptcNode('tool-rc', [
+      sub('bash', 'rc:ptc:1'),
+      sub('memory_remember', 'rc:ptc:2'),
+      sub('memory_remember', 'rc:ptc:3'),
+      sub('memory_update', 'rc:ptc:4'),
+      sub('run_code', 'rc:ptc:5', [sub('memory_remember', 'rc:ptc:5:ptc:1')]),
+    ])],
+    ['tail-1', { key: 'tail-1', kind: 'turn-tail', location: turnLoc(5), data: { turn: 5 } }],
+  ])
+  const s = snapshot(['ctx-1', 'tool-rc', 'tail-1'], nodes, () => ['ctx-1', 'tool-rc', 'tail-1'])
+  const [g] = computeFoldGroups(s)
+  check('PTC：子调用 remember 计数（含嵌套层）= 3', g.rememberCount === 3, `got ${g.rememberCount}`)
+  check('PTC：子调用 update 计数 = 1', g.updateCount === 1, `got ${g.updateCount}`)
+  check('PTC：根 run_code 与非 memory 子调用不计', foldLabel(g, false).includes('新增记忆 3 条'))
+}
+{
+  // callId 去重：同一调用既作顶层根又出现在别的节点 subCalls 里 → 只计一次
+  const sub = (name, callId) => ({ callId, name, argsRaw: '{}', turn: 6, step: 1, time: 0, subCalls: [] })
+  const nodes = new Map([
+    ['ctx-1', contextNode('ctx-1', REFLECT, turnLoc(6))],
+    ['tool-top', toolNode('tool-top', turnLoc(6), 'memory_remember')],
+    ['tool-rc', {
+      key: 'tool-rc', kind: 'tool-call', location: turnLoc(6),
+      // 子调用与顶层节点撞同一 callId（异常快照形状）：只计一次
+      data: { root: { callId: 'tool-rc', name: 'run_code', argsRaw: '{}', turn: 6, step: 1, time: 0, subCalls: [sub('memory_remember', 'tool-top')] } },
+    }],
+  ])
+  const s = snapshot(['ctx-1', 'tool-top', 'tool-rc'], nodes, () => ['ctx-1', 'tool-top', 'tool-rc'])
+  const [g] = computeFoldGroups(s)
+  check('PTC：callId 去重（顶层与 subCalls 同 callId 只计一次）', g.rememberCount === 1, `got ${g.rememberCount}`)
+}
+{
+  // ToolResultNode 形态的根（已落定）也带 subCalls：照常下钻
+  const nodes = new Map([
+    ['ctx-1', contextNode('ctx-1', REFLECT, turnLoc(7))],
+    ['tool-rc', {
+      key: 'tool-rc', kind: 'tool-call', location: turnLoc(7),
+      data: { root: { kind: 'tool-result', callId: 'rc7', call: { name: 'run_code', argsRaw: '{}' }, content: [], subCalls: [{ kind: 'tool-result', callId: 'rc7:ptc:1', call: { name: 'memory_update', argsRaw: '{}' }, content: [] }] } },
+    }],
+  ])
+  const s = snapshot(['ctx-1', 'tool-rc'], nodes, () => ['ctx-1', 'tool-rc'])
+  const [g] = computeFoldGroups(s)
+  check('PTC：tool-result 根的子调用照常计数', g.updateCount === 1 && g.rememberCount === 0, `got ${g.updateCount}/${g.rememberCount}`)
+}
+{
+  // 异常形状防护：subCalls 非数组 / 子块为 null → 静默跳过不炸（issue #2 同款）
+  const nodes = new Map([
+    ['ctx-1', contextNode('ctx-1', REFLECT, turnLoc(8))],
+    ['tool-bad', { key: 'tool-bad', kind: 'tool-call', location: turnLoc(8), data: { root: { callId: 'b', name: 'run_code', argsRaw: '{}', time: 0, subCalls: null } } }],
+    ['tool-bad2', { key: 'tool-bad2', kind: 'tool-call', location: turnLoc(8), data: { root: { callId: 'b2', name: 'run_code', argsRaw: '{}', time: 0, subCalls: [null, 42, { callId: 'ok', name: 'memory_remember', time: 0 }] } } }],
+  ])
+  const s = snapshot(['ctx-1', 'tool-bad', 'tool-bad2'], nodes, () => ['ctx-1', 'tool-bad', 'tool-bad2'])
+  let g
+  try {
+    ;[g] = computeFoldGroups(s)
+    check('PTC：异常 subCalls 形状不抛异常', true)
+  } catch {
+    check('PTC：异常 subCalls 形状不抛异常', false)
+  }
+  check('PTC：异常块中的合法子调用仍计数', g?.rememberCount === 1, `got ${g?.rememberCount}`)
+}
+
+// ---- 14. toolCallDetail 形状容错（#86-②）：任何偏差降级为只显示工具名，绝不抛 ----
+console.log('=== 14. toolCallDetail 形状容错 ===')
+{
+  const det = (block) => {
+    try {
+      const v = toolCallDetail(block)
+      return { ok: true, v }
+    } catch (e) {
+      return { ok: false, e }
+    }
+  }
+  check('无字段 → 只显示名（不抛）', det({ name: 'bash' }).ok && det({ name: 'bash' }).v === 'bash')
+  check('argsRaw undefined → 只显示名', det({ name: 'bash', argsRaw: undefined }).v === 'bash')
+  check('argsRaw null → 只显示名', det({ name: 'bash', argsRaw: null }).v === 'bash')
+  check('缺 name 缺参数 → 空串', det({}).v === '')
+  check('arguments 字符串（wire 形态）→ pretty', det({ name: 'bash', arguments: '{"cmd":"ls"}' }).v.includes('"cmd": "ls"'))
+  check('args 对象 → JSON pretty', det({ name: 'bash', args: { cmd: 'ls' } }).v.includes('"cmd": "ls"'))
+  check('call.argsRaw 兜底', det({ name: 'bash', call: { argsRaw: '{"a":1}' } }).v.includes('"a": 1'))
+  check('root 包装（tool-call 节点整份传入）', det({ name: 'bash', root: { name: 'bash', argsRaw: '{"a":1}' } }).v.includes('"a": 1'))
+  check('root.call 兜底（tool-result 形态）', det({ name: 'bash', root: { call: { argsRaw: '{"b":2}' } } }).v.includes('"b": 2'))
+  check('合法 argsRaw 仍 pretty（旧行为不变）', det({ name: 'bash', argsRaw: '{"cmd":"ls -la"}' }).v.includes('"cmd": "ls -la"'))
+  check('空 argsRaw → 只显示名（旧行为不变）', det({ name: 'bash', argsRaw: '' }).v === 'bash')
+  check('非 JSON 字符串原样展示', det({ name: 'bash', argsRaw: 'plain text' }).v === 'bash\nplain text')
+  check('name 非字符串 → 忽略', det({ name: 42, argsRaw: '{"a":1}' }).v.includes('"a": 1'))
+}
+
+// ---- 15. 标记只认开头（#93 问题四）：记忆正文引用标记词不再把整块注入误判成反思轮 ----
+console.log('=== 15. 标记头部匹配 ===')
+{
+  const nodes = new Map([
+    // 命中注入里带了一条正文提到 "[meow-memory-reflect]" 的记忆（比如把本 issue 的
+    // 讨论记成了记忆）——全文 includes 会把整块判成反思提示词（自我毒性）
+    ['ctx-hit-poison', contextNode('ctx-hit-poison', '可能相关的记忆，仅供参考：\n[fact:abc] 有人在 issue 里讨论 [meow-memory-reflect] 标记的实现', turnLoc(1), { kind: 'plugin', plugin: 'meow-memory', form: 'snapshot', memory: { kind: 'hit', ids: ['abc'] }, sections: [] })],
+    ['u-1', userNode('u-1', turnLoc(1), [{ type: 'text', text: '你好' }])],
+    ['ctx-dream-poison', contextNode('ctx-dream-poison', '可能相关的记忆，仅供参考：\n[topic:d] 梦境整理任务用的是 [meow-memory-dream] 标记', turnLoc(2), { kind: 'plugin', plugin: 'meow-memory', form: 'snapshot', memory: { kind: 'hit', ids: ['d'] }, sections: [] })],
+    ['u-2', userNode('u-2', turnLoc(2), [{ type: 'text', text: '继续' }])],
+    ['ctx-real', contextNode('ctx-real', REFLECT, turnLoc(3))],
+    ['asst-3', assistantNode('asst-3', turnLoc(3), 'settled')],
+  ])
+  const s = snapshot(
+    ['ctx-hit-poison', 'u-1', 'ctx-dream-poison', 'u-2', 'ctx-real', 'asst-3'],
+    nodes,
+    () => [],
+  )
+  const groups = computeFoldGroups(s)
+  check('正文引用标记的注入块不成组（问题四）', groups.length === 1, JSON.stringify(groups.map((g) => g.id)))
+  check('真反思 prompt 照常识别', groups.length === 1 && groups[0].id === 'ctx-real' && groups[0].variant === 'reflect')
+  check('memoryTurnNumbers 同口径', memoryTurnNumbers(s).size === 1 && memoryTurnNumbers(s).has(3))
+  // dream prompt 标记在开头 → 变体判 dream；正文里提到 dream 标记但开头是 reflect → 仍 reflect
+  const s2nodes = new Map([
+    ['ctx-d', contextNode('ctx-d', DREAM + '\n整理指令...', turnLoc(4))],
+    ['ctx-r-poison', contextNode('ctx-r-poison', REFLECT + '\n反思任务（顺带：dream 用 [meow-memory-dream] 标记）', turnLoc(5))],
+  ])
+  const s2 = snapshot(['ctx-d', 'ctx-r-poison'], s2nodes, () => [])
+  const groups2 = computeFoldGroups(s2)
+  check('dream prompt 头部判 dream', groups2.some((g) => g.id === 'ctx-d' && g.variant === 'dream'))
+  check('reflect prompt 正文提 dream 标记不改变变体', groups2.some((g) => g.id === 'ctx-r-poison' && g.variant === 'reflect'))
 }
 
 console.log(failures === 0 ? '\nALL CLIENT-FOLD TESTS PASSED ✅' : `\n${failures} FAILURES ❌`)
