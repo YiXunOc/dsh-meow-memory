@@ -374,6 +374,16 @@ export function validateConfigUserLayer(value: unknown): void {
     // #98：effort 控制 delegate 轮的 reasoningEffort——''（默认）/ 'inherit' / 任意非空值原样下发
     if (ddg.effort !== undefined && typeof ddg.effort !== 'string') throw new Error('delegate.effort 必须是字符串')
   }
+  if (v.projectDir !== undefined) {
+    if (v.projectDir === null || typeof v.projectDir !== 'string') throw new Error('projectDir 必须是字符串')
+    // #102：Windows 的 path.join 不会让绝对段覆盖前缀，绝对路径 projectDir 会拼出
+    // "D:\ws\C:\Users\..." 非法路径，报错只有难自查的 ENOENT。记忆库按工作区隔离
+    //（每工作区 <ws>/<projectDir>/memory.db）是设计内行为，跨工作区共享目前无机制
+    //（homeDir 只管日志/window-index/prompts 覆盖层，不重定向 memory.db）。
+    if (/^(?:[A-Za-z]:[\\/]|\\\\|\/)/.test(v.projectDir.trim())) {
+      throw new Error('projectDir 必须是相对工作区的路径（如 .dsh-meow）——记忆库按工作区隔离是设计内行为，跨工作区共享记忆暂无支持')
+    }
+  }
   if (v.disabledWorkspaces !== undefined) {
     if (!Array.isArray(v.disabledWorkspaces)) throw new Error('disabledWorkspaces 必须是字符串数组')
     for (const p of v.disabledWorkspaces) {
@@ -1411,12 +1421,29 @@ async function applyInner(ctx: Context, config: unknown): Promise<void> {
       //    （dream 任务被 claim 后未及落盘就装配崩溃的形状；窗口此刻非活跃使用场景，
       //    误判代价仅为提前重试一次）。
       if (t === 'turn/end') memoryRoutes.delete(sid)
-      if (t === 'turn/end' && session?.header?.origin !== 'subagent' && (event.data as { reason?: { kind?: string } } | undefined)?.reason?.kind === 'error') {
+      if (t === 'turn/end' && session?.header?.origin !== 'subagent' && (event.data as { reason?: { kind?: string; error?: { code?: unknown; message?: unknown } } | undefined })?.reason?.kind === 'error') {
         const pluginTurn = isPluginTurn.get(sid) === true
         const nakedTurn = turnHadMessage.get(sid) === false // turn/start 已见、其后零消息
         if ((pluginTurn || nakedTurn) && typeof cwd === 'string' && existsSync(memoryDbPath(cwd, resolved.projectDir))) {
-          const outcome = handleMemoryTurnFailure(getDb(cwd, resolved.projectDir), sid, cwd, resolved.projectDir)
-          if (outcome !== 'none') broadcast.broadcast(sid, 'active') // 摘掉 dreaming 呼吸灯（重试/封存状态由后续 sweep 表达）
+          // #106：TRANSPORT（断网/睡眠唤醒补发）是环境性失败，不该烧语义性重试预算
+          //（3 次封存）——释放租约不计数，下个 sweep 自动重试（与 dream 轮
+          // endReason==='error' 分支的 releaseDream 同语义，v0.26.0 断网教训）。
+          // 宿主 dsh-llm-pi-ai 的 classifyPiAiError 把网络类失败统一归码 TRANSPORT；
+          // message 正则兜底老宿主可能不填 code 的形状。
+          const errCode = String((event.data as { reason?: { error?: { code?: unknown } } })?.reason?.error?.code ?? '')
+          const errMsg = String((event.data as { reason?: { error?: { message?: unknown } } })?.reason?.error?.message ?? '')
+          if (errCode === 'TRANSPORT' || /transport|network|connection|ECONN/i.test(errMsg)) {
+            try {
+              const db = getDb(cwd, resolved.projectDir)
+              const lease = db.getDreamLease(sid)
+              if (lease !== null) db.releaseDream(sid, lease.owner)
+              appendFileSync(join(cwd, resolved.projectDir, 'dream-debug.log'), `[${new Date().toISOString()}] dream transport-fail sid=${shortSessionId(sid)} -> released (not counted, #106)\n`)
+            } catch { /* 释放失败不阻塞 */ }
+            broadcast.broadcast(sid, 'active')
+          } else {
+            const outcome = handleMemoryTurnFailure(getDb(cwd, resolved.projectDir), sid, cwd, resolved.projectDir)
+            if (outcome !== 'none') broadcast.broadcast(sid, 'active') // 摘掉 dreaming 呼吸灯（重试/封存状态由后续 sweep 表达）
+          }
         }
       }
       if (isPluginTurn.get(sid)) return // 插件轮内：不 touchWindow
@@ -1739,7 +1766,6 @@ async function applyInner(ctx: Context, config: unknown): Promise<void> {
     if (Date.now() - t0 > 20) perf(`turn-stopping slow ${Date.now() - t0}ms`)
   }
 
-  // Forked memory tasks use a dedicated child route; no parent model request waterfall.
   const dreamSweepBlocked = (ws: string): boolean => workspaceDisabled(ws) || isUntrustedMemoryWorkspace(ws)
   const stopDream = scheduleDream(ctx, resolved.dream, resolved.projectDir, windowIndex, signalDreamState, dreamSweepBlocked, currentMemorySpec)
   ctx.logger.info(

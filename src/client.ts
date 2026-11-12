@@ -357,7 +357,58 @@ function fillBody(container: HTMLElement, id: string, visible: boolean, keys: re
     hint.style.fontSize = '12px'
     body.appendChild(hint)
   }
+  segmentDreamGroups(body)
   bodySigs.set(body, sigOf(container, keys))
+}
+
+/** dream 组标记（AI 终稿回复首行必须携带，prompt 由 dream.ts 填入 {groupMarker}）。 */
+const GROUP_MARKER_RE = /\[meow-dream-group\s+(\d+)\/(\d+)[\s·]*([^\]]*)\]/
+
+/** 从克隆体的文本节点里剥掉第一处组标记（标题已单独展示，正文不再显示原始标记）。 */
+function stripGroupMarker(el: HTMLElement): void {
+  const walker = document.createTreeWalker(el, window.NodeFilter.SHOW_TEXT)
+  for (let node = walker.nextNode(); node !== null; node = walker.nextNode()) {
+    const data = node.nodeValue ?? ''
+    if (GROUP_MARKER_RE.test(data)) {
+      node.nodeValue = data.replace(GROUP_MARKER_RE, '').replace(/^\s+/, '')
+      return
+    }
+  }
+}
+
+/** #95：dream 三组产出同条可见。同一轮的行全部克隆进卡片后，按回复首行的组标记
+ *  （[meow-dream-group N/M 标签]）切段，每段插一个小标题；标记文本从展示中剥掉。
+ *  首个标记之前的行（prompt/过程行）保持原位不归段；没有任何标记 → 一行都不动
+ *  （现状单段，兼容旧会话与 AI 忘写标记的兜底）。 */
+function segmentDreamGroups(body: HTMLElement): void {
+  const children = Array.from(body.children) as HTMLElement[]
+  const first = children.findIndex((c) => GROUP_MARKER_RE.test(c.textContent ?? ''))
+  if (first === -1) return
+  const heading = (n: string, total: string, label: string): HTMLElement => {
+    const h = document.createElement('div')
+    h.setAttribute('data-meow-dream-section', `${n}/${total}`)
+    h.textContent = `${n}/${total} · ${label}`
+    h.style.color = 'var(--dsw-alias-label-secondary, inherit)'
+    h.style.fontSize = '12px'
+    h.style.fontWeight = '600'
+    h.style.margin = '10px 0 4px'
+    h.style.paddingTop = '8px'
+    h.style.borderTop = '1px solid var(--dsw-alias-border-secondary, rgba(127,127,127,.25))'
+    return h
+  }
+  const rebuild = document.createDocumentFragment()
+  for (const child of children.slice(0, first)) rebuild.appendChild(child) // 首标记前的行原样保留
+  let current: HTMLElement | null = null
+  for (const child of children.slice(first)) {
+    const m = (child.textContent ?? '').match(GROUP_MARKER_RE)
+    if (m !== null) {
+      current = heading(m[1], m[2], m[3])
+      rebuild.appendChild(current)
+      stripGroupMarker(child)
+    }
+    rebuild.appendChild(child)
+  }
+  body.replaceChildren(rebuild)
 }
 
 /** 复制/已复制图标（与 dsh 本体 IconCopyOutline16 / IconCheckOutline16 同 path，
@@ -612,6 +663,12 @@ export function mountMemoryFoldView(root: HTMLElement, read: () => FoldViewState
   const apply = (): void => {
     if (disposed) return
     const state = read()
+    // #109：折叠把行 display:none 后容器高度骤减，但滚动区不重算 scrollHeight——
+    // 折叠时用户贴底的话视口留在原 scrollTop，下方留一整片空白（刷新才恢复）。
+    // 前后各读一次 scrollHeight（读属性本身逼浏览器重排），变矮且折叠前贴底（距底
+    // 160px 内）→ 视口贴回真正底部；用户不在底部 → 不动视口。
+    const before = root.scrollHeight
+    const nearBottom = before - root.clientHeight - root.scrollTop <= 160
     const containers = chatFlows(root)
     // 会话切换/压缩后恢复不再属于折叠组的行；只清理本视图的标记。
     const hiddenKeys = new Set([...state.groups.flatMap((g) => g.keys), ...state.injGroups.map((g) => g.id)])
@@ -626,6 +683,8 @@ export function mountMemoryFoldView(root: HTMLElement, read: () => FoldViewState
     applyDelegateNotices(containers, computeDelegateNotices(state.snapshot))
     applyTurnNavHiding(root, state.memTurns)
     state.applyTasks?.(root)
+    const after = root.scrollHeight
+    if (after < before && nearBottom) root.scrollTop = root.scrollHeight
   }
   let timer = 0
   const observer = new MutationObserver(() => {
@@ -840,14 +899,24 @@ export function apply(ctx: any): () => void {
   } catch (e) {
     console.warn('[meow-memory] 文案层初始化失败（UI 退回默认语言）：', e)
   }
+  // 以下四个客户端子系统各自独立降级（#105）：宿主对 entry 激活失败的处理是
+  // 「web boot 致命错误、应用打不开」——任何一处抛错都会连带整个应用。每个
+  // 包 try/catch，失败只丢对应功能，绝不阻断 entry 激活。
+  const safePush = (name: string, start: () => () => void): void => {
+    try {
+      disposers.push(start())
+    } catch (e) {
+      console.warn(`[meow-memory] ${name} 初始化失败（该功能降级，其余不受影响）：`, e)
+    }
+  }
   // 会话列表"已 dream"小月牙：独立于 slots，直接启动（host 路由不可用时静默降级）。
-  disposers.push(startDreamIconManager())
+  safePush('dream 图标', startDreamIconManager)
   // delegate 打点气泡的 dream 状态同步（SSE）：dream 完成时气泡「处理中…」→「已完成 ✓」。
-  disposers.push(startDelegateStateSync())
+  safePush('delegate 气泡同步', startDelegateStateSync)
   // 会话「…」菜单「跳过梦境整理记忆」toggle（v0.16.0）：同上独立启动，静默降级。
-  disposers.push(startDreamSkipManager())
+  safePush('dream 跳过菜单', startDreamSkipManager)
   // 指令菜单 dream 行换官方脸（0.1.7 菜单 DOM 装饰；0.1.6 菜单结构不同天然不命中）。
-  disposers.push(startMenuDreamFace())
+  safePush('菜单 dream 脸', startMenuDreamFace)
   // 设置页「喵记忆」标签页（settings.section 顶级分区，0.1.6/0.1.7 双版本）：
   // 服务缺失、轮询超时或注册失败只警告，不影响折叠/图标。
   try {

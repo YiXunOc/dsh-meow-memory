@@ -183,6 +183,10 @@ export function buildDreamMessage(
 ): ReturnType<typeof createUserMessage> {
   const round = rounds[idx]
   const lbl = (key: string, params?: Record<string, string>): string => fillTemplate(keyedValue('labels', key), params)
+  // #95：组标记。AI 的本组终稿回复第一行必须原样携带它——客户端展开折叠条时按
+  // 标记切段，三组产出同条可见（此前第 2/3 组走 steering 不渲染，产出埋没在
+  // 过渡话里）。标签用 dream.round.* 本地化名，与 dream-header 的 N/M 同源。
+  const groupMarker = `[meow-dream-group ${idx + 1}/${rounds.length} ${lbl(`dream.round.${round.kind}`)}]`
   const lines: string[] = [
     `${DREAM_MARKER} ${lbl('dream.title')}`,
     '',
@@ -198,7 +202,7 @@ export function buildDreamMessage(
   ]
   if (round.kind === 'project-summary') {
     // 项目总结轮：不带条目列表——AI 自己逐个调 memory_project 看当前项目描述（用户拍板 2026-08-22）。
-    lines.push(...resolveSlotText('dream-project-summary', { projects: (round.projects ?? []).join('、') }).split('\n'))
+    lines.push(...resolveSlotText('dream-project-summary', { projects: (round.projects ?? []).join('、'), groupMarker }).split('\n'))
   } else {
     const kwLabel = lbl('dream.row.keywordsLabel')
     const noneLabel = lbl('dream.row.none')
@@ -210,7 +214,7 @@ export function buildDreamMessage(
       .join('\n\n')
     // 列表块：有组 = 空行+组文本（组间空行）；空轮（topic 默认触发）= 换行+提示（对应指导 2）。
     const listBlock = round.groups.length === 0 ? `\n${lbl('dream.topic.empty')}` : `\n\n${groupsText}`
-    lines.push(...resolveSlotText(round.kind === 'topic' ? 'dream-topic' : 'dream-atomic', { list: listBlock }).split('\n'))
+    lines.push(...resolveSlotText(round.kind === 'topic' ? 'dream-topic' : 'dream-atomic', { list: listBlock, groupMarker }).split('\n'))
   }
   return createUserMessage({ content: [{ type: 'text', text: lines.join('\n') }], source: PLUGIN_SOURCE })
 }
@@ -659,7 +663,9 @@ function finalizeDream(db: ReturnType<typeof getDb>, sessionId: string, owner: s
     if (dreamHeartbeats.get(sessionId)?.owner === owner) stopDreamHeartbeat(sessionId)
     db.logDream(
       `window dream ${reason}: ${shortSessionId(sessionId)} groups=${groupsCount} stamped=${stamped} T=${new Date(T).toISOString()}`,
-      { before: undefined, after: undefined },
+      // #108：changes 落真实计数（此前两处调用硬编码 {before:undefined,after:undefined}
+      // → JSON {}，查库的人会误读成"什么都没改"）。stamped=本轮封存/完结条目数。
+      { stamped, groups: groupsCount },
     )
     dreamLog(workspace, dir, `dream ${reason} session=${shortSessionId(sessionId)} groups=${groupsCount} stamped=${stamped}`)
     onDreamState?.(sessionId, 'dreamed')
@@ -1238,6 +1244,11 @@ export function scheduleDream(ctx: Context, cfg: DreamConfig | (() => DreamConfi
   let timer: ReturnType<typeof setTimeout> | undefined
   let stopped = false
   let lastEnabled: boolean | undefined
+  // #106：挂起恢复补发检测。setTimeout 在系统睡眠期间冻结，唤醒后立刻补发——
+  // 那一刻网络常未恢复（Modern Standby 合盖过夜实测：唤醒后 1.5 分钟才连上网），
+  // dream 投出去必然 TRANSPORT 失败并烧掉封存预算。tick 间隔超过 1.5×周期+60s
+  // 即视为系统曾被挂起，本次不投递、5 分钟后再查。
+  let lastTickAt = Date.now()
   const arm = (minutes: number): void => {
     if (stopped) return
     timer = setTimeout(tick, minutes * 60_000)
@@ -1246,15 +1257,22 @@ export function scheduleDream(ctx: Context, cfg: DreamConfig | (() => DreamConfi
   }
   const tick = (): void => {
     let c: DreamConfig | undefined
+    let deferred = false
+    const gapMs = Date.now() - lastTickAt
+    lastTickAt = Date.now()
     try {
       c = read()
       if (c !== undefined && c.enabled !== lastEnabled) {
         lastEnabled = c.enabled
         ctx.logger.info(`meow-memory: dream 调度器${c.enabled ? '启用' : '停用'}（配置热生效，issue #26）`)
       }
-      dreamSweepTick(ctx, c, dir, windowIndex, onDreamState, workspaceDisabled, modelSpec)
-    } finally {
-      arm(checkMinutesOf(c)) // read 抛错时 c=undefined → 按 15min 兜底重排，循环不断
+      if (gapMs > checkMinutesOf(c) * 60_000 * 1.5 + 60_000) {
+        deferred = true
+        ctx.logger.info(`meow-memory: dream 调度器检测到系统挂起 ${Math.round(gapMs / 60_000)} 分钟，本次跳过、5 分钟后再查`)
+      } else {
+        dreamSweepTick(ctx, c, dir, windowIndex, onDreamState, workspaceDisabled, modelSpec)
+      }    } finally {
+      arm(deferred ? 5 : checkMinutesOf(c)) // read 抛错时 c=undefined → 按 15min 兜底重排，循环不断
     }
   }
   let initial: DreamConfig | undefined
