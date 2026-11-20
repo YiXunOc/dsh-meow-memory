@@ -51,7 +51,6 @@ import {
   noteActivity,
   registerLiveAgent,
   scheduleDream,
-  sendMemoryTurn,
   shortSessionId,
   type DreamConfig,
 } from './dream.js'
@@ -237,6 +236,10 @@ const config = z.object({
   hitTopK: z.number().min(0).max(10).default(2),
   /** 导引标题截断长度。 */
   titleMax: z.number().min(10).max(200).default(40),
+  /** 首轮画像条数上限（soul+user 合并池按 importance 降序、同重要性按更新时间新→旧
+   *  截 top N；0=全量默认，现状不变）。只作用于画像层：rules 区不受影响（已有
+   *  全局+importance≥2 双门槛）。被截条目仍可用 memory_search 显式 level 检索。 */
+  profileMax: z.number().min(0).max(500).default(0),
   /** 是否在 ReAct 任务结束后自动注入反思。 */
   reflect: z.boolean().default(true),
   /** 单任务内连续工具 step 达到该值才在结束时触发反思（用户拍板：react ≥7 轮）。 */
@@ -276,6 +279,15 @@ const config = z.object({
   /** 记忆库自动备份（#37，默认关）：每次 dream 收尾把 memory.db 快照轮转到
    *  memory.db.bak（VACUUM INTO 一致性备份，mtime 判增量）。注册期消费，改动需重载。 */
   backup: z
+    .object({
+      enabled: z.boolean().default(false),
+    })
+    .default({}),
+  /** 隐私倾向（默认关=记忆如实记录）：开启后在 memory_remember / memory_update 的
+   *  工具描述中追加红线句，要求模型不记录密钥/Token 等敏感信息原文。prompt 级约束
+   *  （模型可能不听、认不出的凭据形态照样漏），不是写入闸门——取舍由设置页 hint 向
+   *  用户说明。注册期消费，改动需重载。 */
+  privacy: z
     .object({
       enabled: z.boolean().default(false),
     })
@@ -339,6 +351,7 @@ export function validateConfigUserLayer(value: unknown): void {
   reqStr('homeDir')
   reqNum('hitTopK')
   reqNum('titleMax')
+  reqNum('profileMax')
   reqBool('reflect')
   reqNum('reflectTurns')
   reqBool('autoMigrate')
@@ -373,6 +386,12 @@ export function validateConfigUserLayer(value: unknown): void {
     if (ddg.model !== undefined && typeof ddg.model !== 'string') throw new Error('delegate.model 必须是字符串')
     // #98：effort 控制 delegate 轮的 reasoningEffort——''（默认）/ 'inherit' / 任意非空值原样下发
     if (ddg.effort !== undefined && typeof ddg.effort !== 'string') throw new Error('delegate.effort 必须是字符串')
+  }
+  const pv = v.privacy
+  if (pv !== undefined) {
+    if (pv === null || typeof pv !== 'object' || Array.isArray(pv)) throw new Error('privacy 必须是对象')
+    const pvp = pv as Record<string, unknown>
+    if (pvp.enabled !== undefined && typeof pvp.enabled !== 'boolean') throw new Error('privacy.enabled 必须是布尔值')
   }
   if (v.projectDir !== undefined) {
     if (v.projectDir === null || typeof v.projectDir !== 'string') throw new Error('projectDir 必须是字符串')
@@ -435,6 +454,8 @@ interface ResolvedConfig {
   homeDir: string | undefined
   hitTopK: number
   titleMax: number
+  /** 首轮画像条数上限（soul+user 合并池截 top N；0=全量）。注入期消费（首轮+重注入）。 */
+  profileMax: number
   reflect: boolean
   reflectTurns: number
   autoMigrate: boolean
@@ -444,6 +465,8 @@ interface ResolvedConfig {
   delegate: { modelSpec: AgentOptionsSpec | undefined; effort: string | undefined }
   /** 记忆库自动备份（#37）：注册期消费（dream 收尾信号侧）。 */
   backup: { enabled: boolean }
+  /** 隐私倾向：注册期消费（工具描述拼接）。 */
+  privacy: { enabled: boolean }
   /** 工作区停用名单（#28）：原样保留，判定时路径归一。 */
   disabledWorkspaces: string[]
 }
@@ -453,12 +476,17 @@ function resolveConfig(config: unknown): ResolvedConfig {
   const d = (c.dream ?? {}) as Partial<DreamConfig>
   const dg = (c.delegate ?? {}) as { reflect?: boolean; model?: string; effort?: string }
   const bk = (c.backup ?? {}) as { enabled?: boolean }
+  const pv = (c.privacy ?? {}) as { enabled?: boolean }
   return {
     enabled: c.enabled ?? true,
     projectDir: c.projectDir ?? '.dsh-meow',
     homeDir: typeof c.homeDir === 'string' ? c.homeDir : undefined,
     hitTopK: c.hitTopK ?? 2,
     titleMax: c.titleMax ?? 40,
+    // 手编 settings.yaml 不经 zod/设置页校验——这里兜底防御（非有限数字/负数回落全量）。
+    profileMax: typeof c.profileMax === 'number' && Number.isFinite(c.profileMax)
+      ? Math.max(0, Math.round(c.profileMax))
+      : 0,
     reflect: c.reflect ?? true,
     reflectTurns: c.reflectTurns ?? 7,
     autoMigrate: c.autoMigrate ?? true,
@@ -487,6 +515,9 @@ function resolveConfig(config: unknown): ResolvedConfig {
       : [],
     backup: {
       enabled: bk.enabled ?? false,
+    },
+    privacy: {
+      enabled: pv.enabled ?? false,
     },
   }
 }
@@ -603,12 +634,37 @@ function previousConversationRoute(events: readonly unknown[]): { provider: stri
 
 /** 最近一个 turn/end 的 reason.kind（aborted/interrupted 表示用户停止，不反思不推进）。 */
 function lastTurnEndReason(events: readonly unknown[]): string | null {
-  for (let i = events.length - 1; i >= 0; i--) {
+  for (let i = events.length - 1; i >=0; i--) {
     const e = events[i] as { type?: string; data?: { reason?: { kind?: string } } }
     if (e?.type === 'turn/start') break
     if (e?.type === 'turn/end' && typeof e.data?.reason?.kind === 'string') return e.data.reason.kind
   }
   return null
+}
+
+/** 当前 turn 的 turn/end error 详情（code/message）。turn-stopping 事件不携带错误详情，
+ *  turn-stopping 的 dream error 分支要用它做 #118 分类（从日志回扫，同 lastTurnEndReason 口径）。 */
+function lastTurnErrorInfo(events: readonly unknown[]): { code: string; message: string } | null {
+  for (let i = events.length - 1; i >= 0; i--) {
+    const e = events[i] as { type?: string; data?: { reason?: { kind?: string; error?: { code?: unknown; message?: unknown } } } }
+    if (e?.type === 'turn/start') break
+    if (e?.type === 'turn/end' && e.data?.reason?.kind === 'error') {
+      return {
+        code: String(e.data.reason.error?.code ?? ''),
+        message: String(e.data.reason.error?.message ?? ''),
+      }
+    }
+  }
+  return null
+}
+
+/** #118：context-window / egress-fuse 类失败——delegate 小窗口模型 + 长会话的**确定性**
+ *  失败（重试必然复现）。形态：code=CONTEXT_WINDOW_EXCEEDED（litellm，#110），或文案
+ *  含 context window / egress_window_fuse / "the body ITSELF exceeds the window"
+ *  （billion-context ACP egress fuse，#118 实测）。 */
+function isContextWindowError(code: string, message: string): boolean {
+  return code === 'CONTEXT_WINDOW_EXCEEDED'
+    || /contextwindow|context window|egress_window_fuse|body itself exceeds|outbound body measures/i.test(message)
 }
 
 /** apply 包装：错误落盘（homedir/.dsh-meow/apply-error.log），排查 fiber 启动失败。 */
@@ -1264,7 +1320,7 @@ async function applyInner(ctx: Context, config: unknown): Promise<void> {
   registerMemoryTools((t) => {
     const dispose = ctx.tools.register(t)
     if (typeof dispose === 'function') toolDisposers.push(dispose)
-  }, resolved.projectDir)
+  }, resolved.projectDir, { privacy: resolved.privacy.enabled })
   // 会话列表"已 dream"小月牙信号（用户拍板 2026-08-19）：dream 开始推 dreaming、
   // 完成推 dreamed、有新活动推 active。
   const broadcast = new DreamStateBroadcast(ctx.logger)
@@ -1432,13 +1488,26 @@ async function applyInner(ctx: Context, config: unknown): Promise<void> {
           // message 正则兜底老宿主可能不填 code 的形状。
           const errCode = String((event.data as { reason?: { error?: { code?: unknown } } })?.reason?.error?.code ?? '')
           const errMsg = String((event.data as { reason?: { error?: { message?: unknown } } })?.reason?.error?.message ?? '')
-          if (errCode === 'TRANSPORT' || /transport|network|connection|ECONN/i.test(errMsg)) {
+          const cwFail = isContextWindowError(errCode, errMsg)
+          if (errCode === 'TRANSPORT' || (!cwFail && /transport|network|connection|ECONN/i.test(errMsg))) {
+            // TRANSPORT/网络类（#106）：瞬态——释放租约不计数，下个 sweep 自动重试
             try {
               const db = getDb(cwd, resolved.projectDir)
               const lease = db.getDreamLease(sid)
               if (lease !== null) db.releaseDream(sid, lease.owner)
               appendFileSync(join(cwd, resolved.projectDir, 'dream-debug.log'), `[${new Date().toISOString()}] dream transport-fail sid=${shortSessionId(sid)} -> released (not counted, #106)\n`)
             } catch { /* 释放失败不阻塞 */ }
+            broadcast.broadcast(sid, 'active')
+          } else if (cwFail) {
+            // #118：context-window/egress-fuse = 持续性环境失败（重试必然复现）。
+            // #110 曾定「释放不计数」，#118 实测那是无限重试循环 + 会话卡死在 delegate
+            // 模型上——改为计入封存预算（DREAM_MAX_ATTEMPTS 次止损封存），并立即还原
+            // 主模型（不还原则普通轮全部 413，「原地卡死」）。
+            const restored = false // 后台 fork 不覆盖父会话模型，无需还原。
+            const outcome = handleMemoryTurnFailure(getDb(cwd, resolved.projectDir), sid, cwd, resolved.projectDir)
+            try {
+              appendFileSync(join(cwd, resolved.projectDir, 'dream-debug.log'), `[${new Date().toISOString()}] dream context-window-fail sid=${shortSessionId(sid)} restored=${restored} outcome=${outcome} (#118)\n`)
+            } catch { /* 日志失败不阻塞 */ }
             broadcast.broadcast(sid, 'active')
           } else {
             const outcome = handleMemoryTurnFailure(getDb(cwd, resolved.projectDir), sid, cwd, resolved.projectDir)
@@ -1565,6 +1634,7 @@ async function applyInner(ctx: Context, config: unknown): Promise<void> {
       const reinj = buildReinjection(db, ws, sid, readProjectQueried(ws, sid, resolved.projectDir), {
         hitTopK: resolved.hitTopK,
         titleMax: resolved.titleMax,
+        profileMax: resolved.profileMax,
       }, resolved.projectDir)
       clearReinjectPending(ws, sid, resolved.projectDir)
       if (reinj !== null) {
@@ -1605,6 +1675,7 @@ async function applyInner(ctx: Context, config: unknown): Promise<void> {
           const injected = buildInjection(db, ws, sid, firstText, {
             hitTopK: resolved.hitTopK,
             titleMax: resolved.titleMax,
+            profileMax: resolved.profileMax,
           }, resolved.projectDir)
           if (injected) {
             const rewritten = [...decision.messages]
@@ -1713,10 +1784,10 @@ async function applyInner(ctx: Context, config: unknown): Promise<void> {
     const t0 = Date.now()
     if (agent.session.header.origin === 'subagent') return // 子代理不参与（origin 权威判定）
     registerLiveAgent(agent)
+    const sidTs = sessionIdOfAgent(agent)
     const endReason = lastTurnEndReason(sessionEventsOf(agent.session))
     const dreamTurn = wasDreamTurn(sessionEventsOf(agent.session))
     const wsTs = workspaceOfAgent(agent)
-    const sidTs = sessionIdOfAgent(agent)
     if (wsTs) {
       try {
         appendFileSync(join(wsTs, resolved.projectDir, 'dream-debug.log'), `[${new Date().toISOString()}] turn-stopping pid=${process.pid} sid=${shortSessionId(sidTs)} reason=${endReason ?? 'none'} wasDream=${dreamTurn}\n`)

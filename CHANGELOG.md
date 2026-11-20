@@ -1,5 +1,53 @@
 # Changelog
 
+## v0.33.2-integration.0 (local portable integration)
+
+- Merge upstream 0.33.1 while preserving background fork execution, first-request child-only model routing, asynchronous session migration, and task cards.
+- Match the exact 0.2.2-rc.5 `startActivation` contract: pass `parent`, `prompt`, and `agentOptions` on the activation spec, without the retired `request` wrapper.
+- Preserve bounded retries without stamping unfinished fork work as completed; keep fiber-owned asynchronous cleanup.
+- Build, plugin tests, isolated Host loading/tool lifecycle, and manifest admission are verified. Full model-backed fork execution and native Windows Portable remain unverified; see `docs/portable-rc5-compatibility.md`.
+
+## v0.33.1 (2026-11-18)
+
+### 修复：宿主会话事件流兼容 + 失败响一次（#117）
+
+- 0.2.x 宿主移除了 `session.events` getter；访问链硬化为 `snapshotEvents() → ownEvents() → events`（每步 try/catch，rc.3 拍板 API 优先，turn 计数跨 fork/恢复更准）。
+- #117 实测教训：静默失效只有查库才能发现——事件流不可读时每进程一次性 `console.warn` + 工作区 `.dsh-meow/edit-diag.log` 落一行 probe（agent/headerId/cwd/三访问器类型探针），宿主漂移从此可从日志直接定位。
+
+### 修复：dream 长会话委托 413 的止损与还原（#118）
+
+- 识别扩展：context-window 类失败新增 egress fuse 形态（`egress_window_fuse` / "body ITSELF exceeds" / "outbound body measures"，billion-context ACP 实测），与 litellm 的 `CONTEXT_WINDOW_EXCEEDED` 统一归为**持续性环境失败**。
+- 语义修正（推翻 #110 的「释放不计数」）：持续性环境失败计入封存预算（3 次止损封存）——#118 实测「释放不计数」= 每个 sweep 无限重试 + 会话卡死在 delegate 模型上；TRANSPORT/网络类维持「释放不计数」（真瞬态）。
+- 还原主模型：此类失败立即把会话从 delegate 路由 select 回主模型（新增 `restoreMainModelFor`，经 dream.ts 的 `getLiveAgent` 查 live agent）——不还原则后续普通轮全部 413（「会话原地卡死」根因）。
+
+### 修复：插件禁用→启用后工具重复注册（#116 Bug1）
+
+- 工具/路由/命令注销挂 `ctx.effect`（fiber dispose 必然解卷，super-injector 热重载契约）——`ctx.on('dispose')` 在 rc.3 plugin_manager 的 disable→enable 路径上不保证触发，实测禁用后工具残留注册、再启用撞 "already registered" 整插件 failed。`ctx.on('dispose')` 保留双保险（注销幂等）。
+- Bug2（memory_remember 报 TDZ）判定为 Bug1 半死状态的连锁（新旧作用域混杂），无独立复现路径，随 Bug1 修复请报告方复测。
+- 附：FAQ 补源码安装两坑（无 git 走 zip、DSH 内置 Node 不在 PATH 时手动 build）。
+
+## v0.33.0 (2026-11-16)
+
+### 新增：隐私倾向 privacy.enabled（大肥鱼三条建议 ①）
+
+- 设置页新增「隐私」分组（默认关）：开启后 `memory_remember` / `memory_update` 的工具描述追加红线句（content/keywords/goal 不得包含密钥、Token、密码等敏感信息**原文**；涉及时省略该部分、其余照常记录），文案外置三语言包（tools.md `privacy.line`）。
+- prompt 级约束而非写入闸门：模型可能不听、认不出的凭据形态照样漏——设置页 hint 明示这一取舍；想主动记 key 的用户保持默认关闭即可。`keyedValue` 缺键回退空串（实例 prompts 覆盖层可能是老版本），绝不因文案缺失炸掉工具注册。
+
+### 新增：首轮画像条数上限 profileMax（大肥鱼三条建议 ②）
+
+- 首轮快照是唯一无上限注入路径（soul/user 全量直出，反馈方实测 user 层 56 条 1.45 万字）：新增 `profileMax`（默认 0=全量，现状不变）。开启后 soul+user 合并一个池，按 importance 降序 → 同重要性按 updated_at 新→旧截 top N；rules 区不受影响（保持「全局 + importance≥2」双门槛）。
+- 被截条目不记 injected（保持"未见过"，memory_search 显式传 level 仍可检索）；首轮与压缩重注入共用 buildInjectionBody，自动同策略。设置页「注入」分组加字段，i18n ×3、配置文档 ×2 同步。
+
+### 新增：editHistory_infoFrom 编辑史/出处审计列（大肥鱼三条建议 ③）
+
+- 七层表各加一列 TEXT：每次落库写入（remember 新建/合并、update 字段/归档/完结）追加一条事件，分号分隔。格式 `场景-动作-会话短id-turn(n)`（随手记，出处=该轮）或 `场景-动作-会话短id-turnRange(a,b)`（反思/整理轮，素材=a..b-1 轮，b=处理轮本身，含头不含尾；a=上次同类标记所在轮+1，无标记=1）。场景 jot/reflect/dream 由当前轮内的插件标记消息判定；动作 remember/update/archive/stale 直接映射两个写工具的结果。
+- 每个事件自带会话短 id（跨会话编辑同一条记忆不指错日志）；cap 10 保出生事件；拿不到坐标（无会话/事件流不可读）不追加、绝不影响写入；老数据 null，`upgrade()` 自动补列（老库补列 / 全新库建表自带 / 备份恢复后重开，三路径实测）。memory_read 返回该字段并在 render 展示；项目全景「库内结构」尾注附格式说明（供模型翻库时解读）。
+- 只做审计展示，不参与任何运行时判定；`source_session` 现语义不动（dream 圈范围、重注入、命中排除仍依赖它）。
+
+### 修复：宿主会话事件流兼容（桌面版 rc.2 实测教训）
+
+- 桌面版宿主的 agent.session 暴露 `ownEvents()` 方法而非 `events` 数组：editHistory 首版直连 `.events` 拿到空，两次不同轮次的写入都记成 turn(1)。补 `sessionEventsOf` 同款兼容读取（ownEvents() 优先、events 回落）；事件流不可读时不追加事件（宁可没数据不可错数），写入不受影响。
+
 ## v0.31.1 (2026-10-22)
 
 ### 修复：0.2.x 上旧格式轮次的折叠/注入横条全缺（#53/#58/#72）

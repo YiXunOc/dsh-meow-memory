@@ -244,6 +244,11 @@ export const DREAM_MAX_ATTEMPTS = 3
 
 const liveAgents = new Map<string, unknown>() // sessionId -> 顶层 agent（live 引用）
 
+/** 按 session id 取 live agent（#118：session/event 的 turn/end error 分支要用它还原
+ *  主模型——该监听器只拿得到 sid，拿不到 agent 对象）。 */
+export function getLiveAgent(sessionId: string): unknown {
+  return liveAgents.get(sessionId)
+}
 export function registerLiveAgent(agent: { session?: { header?: { id?: string; parentSession?: unknown } } }): void {
   const id = agent.session?.header?.id
   if (typeof id === 'string' && id.length > 0) liveAgents.set(id, agent)
@@ -322,11 +327,25 @@ function safeSteer(agent: unknown, msg: unknown, workspace: string, dir: string,
  * 兼容：followup 0.1.2 起即存在（agent.d.ts 三方法同款）；能力探测，缺失时回退
  * steer——旧宿主行为逐字节不变（继续走共享轮 + 旧折叠形状）。
  */
+/** #110 复测问题 1：宿主 0.2.2 在 pre-step waterfall 之前就 current() 定死本步路由，
+ *  pre-step 里 select() 只对下一步生效——首步永远跑主模型。修法：把 select 提前到
+ *  **turn 入口**（sendMemoryTurn 入队成功后立刻调），第 1 步的 current() 即读到
+ *  delegate。钩子由 index.ts 的 delegate 块注入（spec/effort 在那里）；dream.ts
+ *  保持 spec 无关。测试接点：setMemoryTurnEnqueuedHookForTest。 */
+type MemoryTurnEnqueuedHook = (agent: unknown) => void
+let memoryTurnEnqueuedHook: MemoryTurnEnqueuedHook | undefined
+export function setMemoryTurnEnqueuedHook(fn: MemoryTurnEnqueuedHook | undefined): void {
+  memoryTurnEnqueuedHook = fn
+}
+/** 测试接点（与 setDreamStatesForTest 同款惯例）。 */
+export const setMemoryTurnEnqueuedHookForTest = setMemoryTurnEnqueuedHook
+
 export function sendMemoryTurn(agent: unknown, msg: unknown, workspace: string, dir: string, tag: string): boolean {
   const followup = (agent as { followup?: (m: unknown) => void } | undefined)?.followup
   if (typeof followup !== 'function') return safeSteer(agent, msg, workspace, dir, tag)
   try {
     followup.call(agent, msg)
+    memoryTurnEnqueuedHook?.(agent) // #110：turn 入口 select，首步即 delegate
     return true
   } catch (error: unknown) {
     const text = error instanceof Error ? error.message : String(error)
@@ -432,6 +451,7 @@ export async function runMemoryChild(ctx: Context, parent: unknown, text: string
     | undefined
   // Child work must not use the parent inbox; caller delivery suppresses settlement notices.
   if (typeof service?.startActivation !== 'function') return false
+  const startActivation = service.startActivation.bind(service)
   if (disposedChildContexts.has(ctx)) return false
   const childId = `meow-memory-${randomUUID()}`
   const anchor = parentAnchor(parent)
@@ -454,7 +474,7 @@ export async function runMemoryChild(ctx: Context, parent: unknown, text: string
   ownedMemoryChildren.add(childId) // event handlers and skip_write gate must see the child before publication
   const task = (async (): Promise<boolean> => {
     try {
-      run = await service.startActivation({ provider: 'fork', delivery: 'caller', label, childId, request: { parent, prompt: [{ type: 'text', text }], ...(agentOptions ? { agentOptions } : {}) }, signal: abort.signal })
+      run = await startActivation({ provider: 'fork', delivery: 'caller', label, childId, parent, prompt: [{ type: 'text', text }], ...(agentOptions ? { agentOptions } : {}), signal: abort.signal })
       if (run.childId !== childId) throw new Error('subagent returned a different reserved child id')
       if (abort.signal.aborted) return false
       const result = await Promise.race([
@@ -714,7 +734,7 @@ export function dreamTool(ctx: Context, dir = '.dsh-meow', onDreamState?: DreamS
     },
     async execute(_args: unknown, exec: ToolRunContext) {
       const workspace = workspaceOf(exec)
-      if (!workspace) throw new Error('memory_dream: 无法确定工作区（会话无 cwd）')
+      if (!workspace) throw new Error('memory_dream: 无法确定工作区（会话无 cwd）——记忆工具需在有工作区 cwd 的会话内调用，外部/无会话调用链不受支持（#94）')
       if (!exec.agent) throw new Error('memory_dream: 无法确定当前 agent')
       if (isSubagentAgent(exec.agent)) {
         // 子代理没有独立记忆窗口：写记忆归属父窗口，dream 也归父窗口（2026-09-05

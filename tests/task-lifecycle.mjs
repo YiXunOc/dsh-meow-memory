@@ -10,8 +10,8 @@ const events = [{ type: 'turn/start', seq: 1, data: { turn: 7 } }, { type: 'turn
 const parent = { session: { header: { id: 'parent', cwd: dir }, ownEvents: () => events } }
 const service = { async startActivation(spec) {
   assert.equal(spec.delivery, 'caller')
-  assert.equal(spec.request.parent, parent)
-  assert.equal(spec.request.prompt[0].text.includes('reflection'), true)
+  assert.equal(spec.parent, parent)
+  assert.equal(spec.prompt[0].text.includes('reflection'), true)
   journal.recordChildEvent(spec.childId, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Reviewed; no new memory needed.' }] } } })
   return { childId: spec.childId, result: Promise.resolve({ stopReason: 'completed' }), dispose: async () => {} }
 } }
