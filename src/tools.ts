@@ -334,7 +334,7 @@ function rememberTool(dir: string, privacy: boolean): ToolDefinition {
     parameters: {
       type: 'object',
       additionalProperties: false,
-      required: ['content', 'project', 'keywords', 'importance'],
+      required: ['content', 'project', 'importance'],
       properties: {
         content: { type: 'string', description: T('memory_remember.param.content') },
         level: {
@@ -348,7 +348,19 @@ function rememberTool(dir: string, privacy: boolean): ToolDefinition {
         goal: { type: 'string', description: T('memory_remember.param.goal') },
         importance: { type: 'integer', default: 1, description: T('memory_remember.param.importance') },
         corrected: { type: 'boolean', default: false, description: T('memory_remember.param.corrected') },
-        keywords: { type: 'array', items: { type: 'string' }, description: T('memory_remember.param.keywords') },
+        // #124：keywords 不再 required（缺失时 execute 自动 bigram 提取），且类型放宽
+        // anyOf [array, string]——deepseek-v4.1-flash 实测 9 次调用 0 次写出合法数组
+        //（5 次裸逗号列表/4 次逗号串），逗号串形态 normalizeKeywords 本就支持，schema
+        // 却只允许数组（实现宽容、schema 严格），参数在宿主 JSON.parse/校验阶段就判死。
+        // 注：裸逗号列表（非法 JSON）死在宿主解析层，schema 修不到——本放宽对它是
+        // 间接引导（string 合法 → 模型更可能写出带引号的合法形态）。
+        keywords: {
+          anyOf: [
+            { type: 'array', items: { type: 'string' } },
+            { type: 'string' },
+          ],
+          description: T('memory_remember.param.keywords'),
+        },
       },
     },
     output: {
@@ -372,7 +384,7 @@ function rememberTool(dir: string, privacy: boolean): ToolDefinition {
         const head = v.merged ? '✅ 已合并到已有条目' : '✅ 记忆已写入'
         return [{
           type: 'text' as const,
-          text: `${head}（${String(v.level ?? 'fact')}${typeof v.id === 'string' ? `，id=${v.id.slice(0, 8)}` : ''}）。${proj}${kw}无需重复调用本工具。`,
+          text: `${head}（${String(v.level ?? 'fact')}${typeof v.id === 'string' ? `，id=${v.id}` : ''}）。${proj}${kw}无需重复调用本工具。`,
         }]
       },
     },
@@ -384,16 +396,24 @@ function rememberTool(dir: string, privacy: boolean): ToolDefinition {
       if (content.length === 0) throw new Error(L('remember.error.content'))
       const project = typeof parsed.project === 'string' && parsed.project.trim() ? parsed.project.trim() : null
       if (project === null) throw new Error(L('remember.error.project', { global: globalProjectMarker() }))
-      const keywords = normalizeKeywords(parsed.keywords)
+      let keywords = normalizeKeywords(parsed.keywords)
       if (keywords.length === 0) {
         // 区分「压根没传」与「传了但解析不出任何关键词」（issue #24）：旧实现两者都
         // 报「必填」，用户明明带了 8-13 个关键词却被告知没填，排查方向被带偏。
+        // #124：「压根没传」改为自动 bigram 提取兜底（tools.md 描述「不传则自动
+        // bigram 提取」此前与实现不符——实现是抛错；现在让文档成真，消掉这个模型
+        // 最容易写错的必填字段）；兜底也提不出（content 过短/无内容词）才报必填。
+        // 「传了但归一为空」（如 "、"）→ 保留 keywordsEmpty 报错引导（issue #24 语义不动）。
         const missing = parsed.keywords === undefined || parsed.keywords === null
           || (typeof parsed.keywords === 'string' && parsed.keywords.trim() === '')
           || (Array.isArray(parsed.keywords) && parsed.keywords.length === 0)
-        throw new Error(missing
-          ? L('remember.error.keywords')
-          : L('remember.error.keywordsEmpty', { received: describeArg(parsed.keywords) }))
+        if (missing) {
+          const auto = extractKeywords(content)
+          if (auto.length === 0) throw new Error(L('remember.error.keywords'))
+          keywords = auto
+        } else {
+          throw new Error(L('remember.error.keywordsEmpty', { received: describeArg(parsed.keywords) }))
+        }
       }
       const importanceRaw = coerceNumber(parsed.importance)
       if (importanceRaw === undefined) throw new Error(L('remember.error.importance'))
@@ -721,7 +741,7 @@ function findSimilarTool(dir: string): ToolDefinition {
         const v = value as { hits?: Array<{ id?: string; level?: string; title?: string; content?: string; similarity?: number }> }
         return (v.hits ?? []).map((h) => ({
           type: 'text' as const,
-          text: `[${String(h.level ?? '')} ${String(h.id ?? '').slice(0, 12)}] 相似度 ${Number(h.similarity ?? 0).toFixed(3)} ${String(h.title ?? '')} ${String(h.content ?? '').slice(0, 80)}`,
+          text: `[${String(h.level ?? '')} ${String(h.id ?? '')}] 相似度 ${Number(h.similarity ?? 0).toFixed(3)} ${String(h.title ?? '')} ${String(h.content ?? '').slice(0, 80)}`,
         }))
       },
     },
@@ -733,8 +753,14 @@ function findSimilarTool(dir: string): ToolDefinition {
       const workspace = workspaceOf(exec)
       if (!workspace) throw new Error('memory_find_similar: 无法确定工作区（会话无 cwd）——记忆工具需在有工作区 cwd 的会话内调用，外部/无会话调用链不受支持（#94）')
       const db = getDb(workspace, dir)
-      const found = db.findById(id)
-      if (!found) throw new Error(`memory_find_similar: 未找到记忆 ${id.slice(0, 12)}`)
+      // #123：读路径歧义守卫（与 memory_update 同语义）——findById 前缀碰撞静默取
+      // 首条（fact 排在 lesson 前，实测读错且不报错）。多命中 → 报错列全部候选完整 id。
+      const matches = db.findByIdAll(id)
+      if (matches.length === 0) throw new Error(`memory_find_similar: 未找到记忆 ${id.slice(0, 12)}`)
+      if (matches.length > 1) {
+        throw new Error(`memory_find_similar: 短 id "${id}" 唯一性不足，命中 ${matches.length} 条（${matches.map((m) => `${m.level}:${m.row.id}`).join('；')}），请改用完整 id`)
+      }
+      const found = matches[0]
       const sessionId = sessionIdOf(exec)
       const seen = readSeen(workspace, sessionId ?? 'unknown', dir)
       const kRaw = coerceNumber(parsed.k)
@@ -793,6 +819,19 @@ function readTool(dir: string): ToolDefinition {
         required: ['found'],
         properties: {
           found: { type: 'boolean' },
+          ambiguous: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              required: ['id', 'level'],
+              properties: {
+                id: { type: 'string' },
+                level: { type: 'string' },
+                title: { type: 'string' },
+              },
+            },
+          },
           id: { type: 'string' },
           level: { type: 'string' },
           title: { type: 'string' },
@@ -809,9 +848,14 @@ function readTool(dir: string): ToolDefinition {
         },
       },
       render: (_args, value) => {
-        const v = value as { found?: boolean; level?: unknown; title?: unknown; content?: unknown; status?: unknown; project?: unknown; goal?: unknown; editHistory_infoFrom?: unknown }
+        const v = value as { found?: boolean; ambiguous?: Array<{ id?: string; level?: string; title?: string }>; level?: unknown; title?: unknown; content?: unknown; status?: unknown; project?: unknown; goal?: unknown; editHistory_infoFrom?: unknown }
         const hint = '如果你确实需要更多细节，可以直接去聊天记录里搜索相关关键词。'
         if (!v.found) return [{ type: 'text' as const, text: `未找到该记忆。${hint}` }]
+        if (Array.isArray(v.ambiguous) && v.ambiguous.length > 0) {
+          // #123：短 id 前缀碰撞时不猜内容（读错且不报错是本次最危险的一点）——只回
+          // 全部候选完整 id，模型改用完整 id 重读（不必再跑 search）。
+          return [{ type: 'text' as const, text: `短 id 命中 ${v.ambiguous.length} 条记忆（前缀碰撞），本回执不含猜测内容——请改用以下完整 id 重读：${v.ambiguous.map((a) => `[${String(a.level ?? '')}:${String(a.id ?? '')}]`).join('、')}` }]
+        }
         const parts = [`[${String(v.level ?? '')}] ${String(v.title ?? '')}（${String(v.status ?? '')}）`]
         if (v.project) parts.push(`项目：${String(v.project)}`)
         if (v.goal) parts.push(`目标：${String(v.goal)}`)
@@ -828,9 +872,19 @@ function readTool(dir: string): ToolDefinition {
       if (!id) throw new Error('memory_read: id 不能为空')
       const workspace = workspaceOf(exec)
       if (!workspace) throw new Error('memory_read: 无法确定工作区（会话无 cwd）——记忆工具需在有工作区 cwd 的会话内调用，外部/无会话调用链不受支持（#94）')
-      const found = getDb(workspace, dir).findById(id)
-      if (!found) return { found: false }
-      const { row } = found
+      const db = getDb(workspace, dir)
+      // #123 读路径歧义处理：findById 前缀碰撞静默取首条（fact 排在 lesson 前，实测
+      // 读错且不报错）是 #123 最危险的一点。多命中 → 不猜内容：只回全部候选完整 id
+      //（模型改用完整 id 重读，不必再跑 search）；单命中/完整 id → 原样返回。
+      const matches = db.findByIdAll(id)
+      if (matches.length === 0) return { found: false }
+      if (matches.length > 1) {
+        return {
+          found: true,
+          ambiguous: matches.map((m) => ({ id: m.row.id, level: m.level, title: m.row.title ?? '' })),
+        }
+      }
+      const { row } = matches[0]
       // 查阅留痕（v0.17.0）：dream 第一轮清单的"查阅过"源（memory_project 全景不标记，第三轮专门复查）。
       markAccessed(workspace, sessionIdOf(exec) ?? 'unknown', [row.id], dir)
       return {
@@ -872,7 +926,13 @@ function updateTool(dir: string, privacy: boolean): ToolDefinition {
         importance: { type: 'integer', description: T('memory_update.param.importance') },
         goal: { type: 'string', description: T('memory_update.param.goal') },
         project: { type: 'string', description: T('memory_update.param.project') },
-        keywords: { type: 'array', items: { type: 'string' }, description: T('memory_update.param.keywords') },
+        keywords: {
+          anyOf: [
+            { type: 'array', items: { type: 'string' } },
+            { type: 'string' },
+          ],
+          description: T('memory_update.param.keywords'),
+        },
       },
     },
     output: {
@@ -888,7 +948,7 @@ function updateTool(dir: string, privacy: boolean): ToolDefinition {
       },
       render: (_args, value) => {
         const v = value as { ok?: boolean; level?: unknown; id?: unknown }
-        return [{ type: 'text' as const, text: v.ok ? `✅ 已更新（${String(v.level ?? '')} ${String(v.id ?? '').slice(0, 8)}）。` : '更新失败：未找到该记忆。' }]
+        return [{ type: 'text' as const, text: v.ok ? `✅ 已更新（${String(v.level ?? '')} ${String(v.id ?? '')}）。` : '更新失败：未找到该记忆。' }]
       },
     },
     async execute(args: unknown, exec: ToolRunContext) {
@@ -905,7 +965,7 @@ function updateTool(dir: string, privacy: boolean): ToolDefinition {
       const matches = db.findByIdAll(id)
       if (matches.length > 1) {
         const list = matches
-          .map((m) => `${m.level}:${m.row.id.slice(0, 8)} ${m.row.title || m.row.content.slice(0, 40)}`)
+          .map((m) => `${m.level}:${m.row.id} ${m.row.title || m.row.content.slice(0, 40)}`)
           .join('；')
         throw new Error(`memory_update: 短 id "${id}" 命中 ${matches.length} 条（${list}），请改用完整 id`)
       }
@@ -945,7 +1005,7 @@ function updateTool(dir: string, privacy: boolean): ToolDefinition {
     },
     presentCall(args: unknown): { card: 'generic'; title: string; kind: 'write' } {
       const parsed = args as { id?: unknown; status?: unknown }
-      return { card: 'generic', title: `memory_update: ${String(parsed.id ?? '').slice(0, 8)}${parsed.status ? ` → ${String(parsed.status)}` : ''}`, kind: 'write' }
+      return { card: 'generic', title: `memory_update: ${String(parsed.id ?? '').slice(0, 12)}${parsed.status ? ` → ${String(parsed.status)}` : ''}`, kind: 'write' }
     },
   }
 }
